@@ -496,4 +496,61 @@ class Socks5ProxyServerTest {
             assertEquals(0, proxy.activeConnections)
         }
     }
+
+    @Test fun blockedDnsDoesNotSurviveAsConnectionOrPreventLiteralConnect() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val resolver = BoundedDnsResolver(1, lookup = {
+            entered.countDown()
+            awaitGate(release)
+            arrayOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+        })
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { target ->
+            target.soTimeout = 5000
+            val old = Socks5ProxyServer(port = 0, maxConnections = 1,
+                dnsResolver = resolver).also { it.start(); proxies.add(it) }
+            try {
+                Socket("127.0.0.1", old.boundPort).use { client ->
+                    client.soTimeout = 5000
+                    val input = DataInputStream(client.getInputStream())
+                    val output = client.getOutputStream()
+                    output.write(byteArrayOf(5, 1, 0))
+                    assertArrayEquals(byteArrayOf(5, 0), ByteArray(2).also(input::readFully))
+                    val host = "blocked.invalid".toByteArray(Charsets.US_ASCII)
+                    output.write(byteArrayOf(5, 1, 0, 3, host.size.toByte()) + host +
+                        byteArrayOf((target.localPort ushr 8).toByte(), target.localPort.toByte()))
+                    assertTrue(entered.await(5, TimeUnit.SECONDS))
+                    old.close()
+                    assertEquals(-1, input.read())
+                    assertTrue(old.awaitTermination(5, TimeUnit.SECONDS))
+                    assertEquals(0, old.admittedConnections)
+                    assertEquals(1, resolver.snapshot().detached)
+                }
+                val replacement = Socks5ProxyServer(port = 0, maxConnections = 1,
+                    dnsResolver = resolver).also { it.start(); proxies.add(it) }
+                // A replacement generation shares the same exhausted DNS lane.
+                // Literal addresses must nevertheless be usable.
+                connect(replacement, "127.0.0.1", target.localPort, false).use { client ->
+                    target.accept().use { peer ->
+                        peer.soTimeout = 5000
+                        client.getOutputStream().write(42)
+                        assertEquals(42, peer.getInputStream().read())
+                    }
+                }
+                replacement.close()
+                assertTrue(replacement.awaitTermination(5, TimeUnit.SECONDS))
+                assertEquals(1, resolver.snapshot().outstanding)
+            } finally {
+                release.countDown()
+                old.close()
+            }
+            awaitCondition { resolver.snapshot().outstanding == 0 }
+            // A detached lookup must not create a late destination connection.
+            target.soTimeout = 200
+            try {
+                target.accept().close()
+                fail("Late DNS result initiated a connection")
+            } catch (_: java.net.SocketTimeoutException) { }
+        }
+    }
 }

@@ -38,9 +38,11 @@ class Socks5ProxyServer internal constructor(
     private val handshakeTimeoutMs: Int = 15_000,
     workerExecutor: ExecutorService? = null,
     private val beforeAdmission: (() -> Unit)? = null,
-    private val beforePeerConnect: (() -> Unit)? = null
+    private val beforePeerConnect: (() -> Unit)? = null,
+    private val dnsResolver: BoundedDnsResolver = BoundedDnsResolver.user,
+    private val dnsTimeoutMs: Long = 15_000L
 ) : AutoCloseable {
-    init { require(maxConnections > 0) }
+    init { require(maxConnections > 0); require(dnsTimeoutMs > 0) }
 
     // All connection ownership, admission and sealing are linearized here.
     // No socket I/O, callbacks or waits while holding this lock.
@@ -278,9 +280,15 @@ class Socks5ProxyServer internal constructor(
             val command = input.readUnsignedByte()
             input.readUnsignedByte() // RSV
             val addressType = input.readUnsignedByte()
+            // Numeric SOCKS address types are already resolved. Keep them
+            // independent of the process-wide DNS worker budget.
+            val literal = when (addressType) {
+                0x01 -> InetAddress.getByAddress(ByteArray(4).also(input::readFully))
+                0x04 -> InetAddress.getByAddress(ByteArray(16).also(input::readFully))
+                else -> null
+            }
             val host = when (addressType) {
-                0x01 -> ByteArray(4).also(input::readFully).let { InetAddress.getByAddress(it).hostAddress }
-                0x04 -> ByteArray(16).also(input::readFully).let { InetAddress.getByAddress(it).hostAddress }
+                0x01, 0x04 -> null
                 0x03 -> {
                     val length = input.readUnsignedByte()
                     if (length == 0) {
@@ -305,7 +313,9 @@ class Socks5ProxyServer internal constructor(
             }
 
             val peer = try {
-                connectToTarget(connection, host, targetPort)
+                val addresses = if (literal != null) arrayOf(literal)
+                    else dnsResolver.resolve(checkNotNull(host), dnsTimeoutMs)
+                connectToTarget(connection, addresses, targetPort)
             } catch (e: IOException) {
                 sendFailure(output, when (e) {
                     is ConnectException -> 0x05
@@ -350,11 +360,8 @@ class Socks5ProxyServer internal constructor(
         }
     }
 
-    /** DNS is resolved on Android; try all returned IPs (IPv6/IPv4 fallback).
-     *  DNS lookup itself uses Android's resolver and is not covered by TCP timeout.
-     */
-    private fun connectToTarget(connection: Connection, host: String, port: Int): Socket {
-        val addresses = InetAddress.getAllByName(host)
+    /** Try all resolved addresses within a separate TCP deadline. */
+    private fun connectToTarget(connection: Connection, addresses: Array<InetAddress>, port: Int): Socket {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectTimeoutMs.toLong())
         var last: IOException? = null
         for (address in addresses) {
