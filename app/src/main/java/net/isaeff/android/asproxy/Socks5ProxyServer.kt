@@ -72,7 +72,8 @@ class Socks5ProxyServer internal constructor(
     internal val admittedConnections: Int get() = synchronized(registryLock) { connections.size }
 
     internal enum class CloseReason {
-        NEGOTIATION_ENDED, HANDSHAKE_TIMEOUT, CONNECT_FAILED, NORMAL_EOF,
+        NEGOTIATION_ENDED, HANDSHAKE_TIMEOUT, DNS_FAILED, DNS_TIMEOUT,
+        CONNECT_FAILED, CONNECT_TIMEOUT, NORMAL_EOF,
         READ_ERROR, WRITE_ERROR, HALF_CLOSE_ERROR, HALF_CLOSE_TIMEOUT,
         WRITE_STALL, GENERATION_SHUTDOWN, INTERNAL_ERROR, WORKER_REJECTED
     }
@@ -92,6 +93,7 @@ class Socks5ProxyServer internal constructor(
 
     private class Connection(val client: Socket, val acceptedNs: Long) {
         var phase = Phase.HANDSHAKE
+        var phaseStartedNs = acceptedNs
         val up = Direction(acceptedNs)
         val down = Direction(acceptedNs)
         var reason: CloseReason? = null
@@ -342,6 +344,9 @@ class Socks5ProxyServer internal constructor(
         if (connection.phase == Phase.HANDSHAKE &&
             expired(now, connection.acceptedNs, handshakeTimeoutMs.toLong()))
             return CloseReason.HANDSHAKE_TIMEOUT
+        if (connection.phase == Phase.CONNECTING &&
+            expired(now, connection.phaseStartedNs, connectTimeoutMs.toLong()))
+            return CloseReason.CONNECT_TIMEOUT
         for (direction in listOf(connection.up, connection.down)) {
             val started = direction.writeStartedNs
             if (started != null && expired(now, started, writeStallMs))
@@ -367,6 +372,7 @@ class Socks5ProxyServer internal constructor(
                 expired(nowNs(), connection.acceptedNs, handshakeTimeoutMs.toLong())) false
             else {
                 connection.phase = phase
+                connection.phaseStartedNs = nowNs()
                 true
             }
         }
@@ -466,6 +472,13 @@ class Socks5ProxyServer internal constructor(
                 if (!enterPhase(connection, Phase.CONNECTING)) return
                 connectToTarget(connection, addresses, targetPort)
             } catch (e: IOException) {
+                val reason = synchronized(registryLock) {
+                    if (connection.phase == Phase.RESOLVING) {
+                        if (e is SocketTimeoutException) CloseReason.DNS_TIMEOUT else CloseReason.DNS_FAILED
+                    } else {
+                        if (e is SocketTimeoutException) CloseReason.CONNECT_TIMEOUT else CloseReason.CONNECT_FAILED
+                    }
+                }
                 if (!enterPhase(connection, Phase.REPLY)) return
                 sendFailure(connection, output, when (e) {
                     is ConnectException -> 0x05
@@ -473,7 +486,7 @@ class Socks5ProxyServer internal constructor(
                     is SocketTimeoutException -> 0x06
                     else -> 0x01
                 })
-                requestClose(connection, CloseReason.CONNECT_FAILED)
+                requestClose(connection, reason)
                 return
             }
 
@@ -507,7 +520,8 @@ class Socks5ProxyServer internal constructor(
 
     /** Try all resolved addresses within a separate TCP deadline. */
     private fun connectToTarget(connection: Connection, addresses: Array<InetAddress>, port: Int): Socket {
-        val deadline = nowNs() + TimeUnit.MILLISECONDS.toNanos(connectTimeoutMs.toLong())
+        val deadline = synchronized(registryLock) { connection.phaseStartedNs } +
+            TimeUnit.MILLISECONDS.toNanos(connectTimeoutMs.toLong())
         var last: IOException? = null
         for (address in addresses) {
             val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - nowNs())
@@ -522,9 +536,11 @@ class Socks5ProxyServer internal constructor(
                 if (!running) throw SocketException("SOCKS server stopped")
                 peer.tcpNoDelay = true
                 peer.keepAlive = true
-                // Limit an unusable first IPv6 address to 5 seconds.
+                // Recompute after setup, within the absolute phase budget.
+                val remaining = deadline - nowNs()
+                if (remaining <= 0L) throw SocketTimeoutException("TCP deadline expired")
                 peer.connect(InetSocketAddress(address, port),
-                    minOf(5000L, remainingMs).coerceAtLeast(1L).toInt())
+                    minOf(5000L, TimeUnit.NANOSECONDS.toMillis(remaining)).coerceAtLeast(1L).toInt())
                 if (nowNs() - deadline >= 0L) throw SocketTimeoutException("TCP deadline expired")
                 return peer
             } catch (e: IOException) {
@@ -537,6 +553,7 @@ class Socks5ProxyServer internal constructor(
                 throw e
             }
         }
+        if (nowNs() - deadline >= 0L) throw SocketTimeoutException("TCP deadline expired")
         throw last ?: SocketTimeoutException("No usable address before TCP deadline")
     }
 
