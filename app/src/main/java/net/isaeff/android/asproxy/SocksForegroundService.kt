@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
@@ -133,7 +134,7 @@ class SocksForegroundService : Service() {
         try {
             val proxy = Socks5ProxyServer(Aap2Ports.LOCAL_SOCKS5, onConnectionLimit = { rejected ->
                 AAPLog.append("SOCKS connection limit reached: rejected " + rejected)
-            })
+            }, nowNs = SystemClock::elapsedRealtimeNanos)
             proxy.start()
             socksServer = proxy
             keystoreTunnelManager = KeystoreSshTunnelManager(this, profile, proxy.boundPort).apply {
