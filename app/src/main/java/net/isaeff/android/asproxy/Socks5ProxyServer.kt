@@ -267,14 +267,15 @@ class Socks5ProxyServer internal constructor(
     }
 
     private fun finishTask(connection: Connection) {
-        val last = synchronized(registryLock) {
+        val claimed = synchronized(registryLock) {
             check(connection.tasks > 0)
             connection.tasks--
+            val close = connection.tasks == 0 && markClosing(connection,
+                if (connection.relaying) CloseReason.NORMAL_EOF else CloseReason.NEGOTIATION_ENDED)
             finalizeIfComplete(connection)
-            connection.tasks == 0
+            close
         }
-        if (last) requestClose(connection, if (connection.relaying) CloseReason.NORMAL_EOF
-            else CloseReason.NEGOTIATION_ENDED)
+        if (claimed) closeOwnedSockets(connection)
     }
 
     // Only the first closer performs cleanup. The slot stays occupied until
@@ -374,20 +375,25 @@ class Socks5ProxyServer internal constructor(
     }
 
     private fun trackedWrite(
-        connection: Connection, direction: Direction, action: () -> Unit
+        connection: Connection, direction: Direction,
+        failureReason: CloseReason = CloseReason.WRITE_ERROR, action: () -> Unit
     ) {
         synchronized(registryLock) {
             if (sealed || connection.closing) throw SocketException("Connection closing")
             direction.writeStartedNs = nowNs()
         }
+        var completed = false
         try {
             action()
-            synchronized(registryLock) { direction.progressNs = nowNs() }
+            completed = true
         } catch (e: IOException) {
-            requestClose(connection, CloseReason.WRITE_ERROR)
+            requestClose(connection, failureReason)
             throw e
         } finally {
-            synchronized(registryLock) { direction.writeStartedNs = null }
+            synchronized(registryLock) {
+                if (completed) direction.progressNs = nowNs()
+                direction.writeStartedNs = null
+            }
         }
     }
 
@@ -556,9 +562,10 @@ class Socks5ProxyServer internal constructor(
                 // Only a real EOF propagates a half-close. A reset or write
                 // error instead closes both sides and wakes the sibling.
                 try {
-                    destination.shutdownOutput()
+                    trackedWrite(connection, direction, CloseReason.HALF_CLOSE_ERROR) {
+                        destination.shutdownOutput()
+                    }
                 } catch (_: IOException) {
-                    requestClose(connection, CloseReason.HALF_CLOSE_ERROR)
                     return
                 }
                 synchronized(registryLock) { direction.eofNs = nowNs() }
@@ -594,12 +601,12 @@ class Socks5ProxyServer internal constructor(
             running = false
             val bound = listener
             listener = null
-            bound to connections.toList()
+            bound to connections.filter { markClosing(it, CloseReason.GENERATION_SHUTDOWN) }
         }
         try {
             try { server?.close() } catch (_: IOException) { }
             scannerThread?.interrupt()
-            snapshot.forEach { requestClose(it, CloseReason.GENERATION_SHUTDOWN) }
+            snapshot.forEach(::closeOwnedSockets)
             workers.shutdownNow().forEach { task ->
                 (task as? OwnedTask)?.discard()
             }
