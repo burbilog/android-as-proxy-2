@@ -44,7 +44,7 @@ internal class OwnedSshSocket(
 
         // Resolve using a separate process-wide budget. DNS tasks never own
         // this factory or a socket; only the waiting caller checks cancellation.
-        val addresses = resolver.resolve(host, dnsTimeoutMs, cancelled = { isClosed })
+        val addresses = resolver.resolve(host, dnsTimeoutMs, deadlineClock = nowNs, cancelled = { isClosed })
         requireOpen()
         val deadline = nowNs() + TimeUnit.MILLISECONDS.toNanos(connectTimeoutMs)
         var last: IOException? = null
