@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * hostname and result, never a SOCKS connection or transport generation.
  */
 internal class BoundedDnsResolver(
-    capacity: Int,
+    private val capacity: Int,
     private val lookup: (String) -> Array<InetAddress> = InetAddress::getAllByName,
     private val nowNs: () -> Long = System::nanoTime
 ) {
@@ -62,7 +62,13 @@ internal class BoundedDnsResolver(
     fun resolve(host: String, timeoutMs: Long): Array<InetAddress> {
         require(timeoutMs > 0)
         val request = Request(host, nowNs())
-        synchronized(lock) { pending.add(request) }
+        synchronized(lock) {
+            if (pending.size >= capacity) {
+                rejected++
+                throw SocketException("DNS worker budget exhausted")
+            }
+            pending.add(request)
+        }
         try {
             executor.execute { perform(request) }
         } catch (_: RejectedExecutionException) {
