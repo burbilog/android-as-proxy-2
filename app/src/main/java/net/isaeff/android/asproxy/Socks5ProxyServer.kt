@@ -12,11 +12,10 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -37,20 +36,39 @@ class Socks5ProxyServer internal constructor(
     private val halfCloseIdleMs: Long = 180_000L,
     private val readPollMs: Int = 30_000,
     private val handshakeTimeoutMs: Int = 15_000,
-    workerExecutor: ExecutorService? = null
+    workerExecutor: ExecutorService? = null,
+    private val beforeAdmission: (() -> Unit)? = null,
+    private val beforePeerConnect: (() -> Unit)? = null
 ) : AutoCloseable {
-    private val limit = Semaphore(maxConnections)
+    init { require(maxConnections > 0) }
+
+    // All connection ownership, admission and sealing are linearized here.
+    // No socket I/O, callbacks or waits while holding this lock.
+    private val registryLock = Any()
+    private val connections = mutableSetOf<Connection>()
+    private var sealed = false
+    private var starting = false
+    private var shutdownComplete = false
     private val rejectedCounter = AtomicLong()
     val rejectedConnections: Long get() = rejectedCounter.get()
 
     /** Actual payload bytes sent towards the destination and back to the SOCKS client. */
     private val uplinkCounter = AtomicLong()
     private val downlinkCounter = AtomicLong()
-    private val activeCounter = AtomicInteger()
     val bytesToInternet: Long get() = uplinkCounter.get()
     val bytesFromInternet: Long get() = downlinkCounter.get()
-    val activeConnections: Int get() = activeCounter.get()
-    private val openSockets = ConcurrentHashMap.newKeySet<Socket>()
+    val activeConnections: Int get() = synchronized(registryLock) {
+        connections.count { it.relaying }
+    }
+    internal val admittedConnections: Int get() = synchronized(registryLock) { connections.size }
+
+    private class Connection(val client: Socket) {
+        var peer: Socket? = null
+        var tasks = 1 // Admission reserves the initial handler before submission.
+        var relaying = false
+        var closing = false
+        var socketsClosed = false
+    }
     private val threadNumber = AtomicInteger()
     private val workers = workerExecutor ?: Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "AAP2-socks-${threadNumber.incrementAndGet()}").apply { isDaemon = true }
@@ -62,23 +80,39 @@ class Socks5ProxyServer internal constructor(
 
     val boundPort: Int get() = listener?.localPort ?: throw IllegalStateException("Not started")
 
-    @Synchronized
     fun start() {
-        if (running) return
-        check(!workers.isShutdown) { "Stopped SOCKS server cannot be restarted; create another instance" }
-        val socket = ServerSocket()
-        try {
-            socket.reuseAddress = true
-            socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
-        } catch (e: Exception) {
-            socket.close()
-            throw e
+        synchronized(registryLock) {
+            if (running) return
+            check(!sealed && !starting && !workers.isShutdown) { "SOCKS server cannot be started" }
+            starting = true
         }
-        listener = socket
-        running = true
-        acceptThread = Thread({ acceptLoop(socket) }, "AAP2-socks-accept").apply {
-            isDaemon = true
-            start()
+        var socket: ServerSocket? = null
+        var published = false
+        try {
+            val bound = ServerSocket()
+            socket = bound
+            bound.reuseAddress = true
+            bound.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port))
+            val thread = Thread({ acceptLoop(bound) }, "AAP2-socks-accept").apply {
+                isDaemon = true
+            }
+            synchronized(registryLock) {
+                check(!sealed) { "SOCKS server stopped during start" }
+                listener = bound
+                running = true
+                try {
+                    thread.start()
+                } catch (e: RuntimeException) {
+                    listener = null
+                    running = false
+                    throw e
+                }
+                acceptThread = thread
+                published = true
+            }
+        } finally {
+            if (!published) try { socket?.close() } catch (_: IOException) { }
+            synchronized(registryLock) { starting = false }
         }
     }
 
@@ -86,38 +120,31 @@ class Socks5ProxyServer internal constructor(
         while (running) {
             try {
                 val client = server.accept()
-                if (!running || !limit.tryAcquire()) {
-                    if (running) {
-                        val rejected = rejectedCounter.incrementAndGet()
-                        if (rejected == 1L || rejected % 32L == 0L) {
-                            try { onConnectionLimit?.invoke(rejected) }
-                            catch (_: RuntimeException) { /* logging cannot break accept */ }
+                var connection: Connection? = null
+                var rejected = 0L
+                try {
+                    beforeAdmission?.invoke()
+                    synchronized(registryLock) {
+                        if (!sealed) {
+                            if (connections.size < maxConnections) {
+                                connection = Connection(client).also { connections.add(it) }
+                            } else {
+                                rejected = rejectedCounter.incrementAndGet()
+                            }
                         }
                     }
-                    client.close()
+                } finally {
+                    if (connection == null) closeQuietly(client)
+                }
+                val admitted = connection
+                if (admitted == null) {
+                    if (rejected != 0L && (rejected == 1L || rejected % 32L == 0L)) {
+                        try { onConnectionLimit?.invoke(rejected) }
+                        catch (_: RuntimeException) { /* logging cannot break accept */ }
+                    }
                     continue
                 }
-                openSockets.add(client)
-                try {
-                    workers.execute {
-                        try {
-                            handleClient(client)
-                        } catch (e: Exception) {
-                            // A worker-side submit can race close()/shutdownNow().
-                            // Uncaught RuntimeExceptions on Android can kill the
-                            // entire process, not just the connection.
-                            if (running) java.util.logging.Logger.getLogger("AAP2-SOCKS")
-                                .warning("SOCKS worker failed: " + e.javaClass.simpleName)
-                        } finally {
-                            closeTracked(client)
-                            limit.release()
-                        }
-                    }
-                } catch (e: RuntimeException) {
-                    closeTracked(client)
-                    limit.release()
-                    if (!running) return
-                }
+                submitOwned(admitted) { handleClient(admitted) }
             } catch (_: SocketException) {
                 if (!running) return
             } catch (_: IOException) {
@@ -126,8 +153,107 @@ class Socks5ProxyServer internal constructor(
         }
     }
 
-    private fun handleClient(client: Socket) {
-        var upstream: Socket? = null
+    // execute(), rather than submit(), lets shutdownNow() return our actual
+    // queued tasks. A never-started task must settle the same reservation as
+    // a running task; interrupting/cancelling it is not proof of completion.
+    private inner class OwnedTask(
+        private val connection: Connection,
+        private val action: () -> Unit
+    ) : Runnable {
+        private val claimed = AtomicBoolean()
+
+        override fun run() {
+            if (!claimed.compareAndSet(false, true)) return
+            try {
+                if (synchronized(registryLock) { !sealed && !connection.closing }) action()
+            } catch (e: Exception) {
+                requestClose(connection)
+                if (running) java.util.logging.Logger.getLogger("AAP2-SOCKS")
+                    .warning("SOCKS worker failed: " + e.javaClass.simpleName)
+            } finally {
+                finishTask(connection)
+            }
+        }
+
+        fun discard() {
+            if (claimed.compareAndSet(false, true)) {
+                requestClose(connection)
+                finishTask(connection)
+            }
+        }
+    }
+
+    // The caller already reserved the task under registryLock.
+    private fun submitOwned(connection: Connection, action: () -> Unit): Boolean {
+        val task = OwnedTask(connection, action)
+        return try {
+            workers.execute(task)
+            true
+        } catch (_: RuntimeException) {
+            task.discard()
+            false
+        }
+    }
+
+    private fun beginRelay(connection: Connection): Boolean = synchronized(registryLock) {
+        if (sealed || connection.closing) return@synchronized false
+        connection.relaying = true
+        connection.tasks++ // Reserve the response worker before submitting it.
+        true
+    }
+
+    private fun attachPeer(connection: Connection, peer: Socket): Boolean =
+        synchronized(registryLock) {
+            if (sealed || connection.closing) return@synchronized false
+            check(connection.peer == null)
+            connection.peer = peer
+            true
+        }
+
+    private fun discardPeer(connection: Connection, peer: Socket) {
+        closeQuietly(peer)
+        synchronized(registryLock) {
+            if (connection.peer === peer) connection.peer = null
+        }
+    }
+
+    private fun finishTask(connection: Connection) {
+        val last = synchronized(registryLock) {
+            check(connection.tasks > 0)
+            connection.tasks--
+            finalizeIfComplete(connection)
+            connection.tasks == 0
+        }
+        if (last) requestClose(connection)
+    }
+
+    // Only the first closer performs cleanup. The slot stays occupied until
+    // both the actual socket-close calls and all task reservations finish.
+    private fun requestClose(connection: Connection) {
+        val peer = synchronized(registryLock) {
+            if (connection.closing) return
+            connection.closing = true
+            connection.peer
+        }
+        try {
+            closeQuietly(connection.client)
+            peer?.let(::closeQuietly)
+        } finally {
+            synchronized(registryLock) {
+                connection.socketsClosed = true
+                finalizeIfComplete(connection)
+            }
+        }
+    }
+
+    private fun finalizeIfComplete(connection: Connection) {
+        if (connection.tasks == 0 && connection.socketsClosed) {
+            check(connections.remove(connection))
+        }
+    }
+
+    private fun handleClient(connection: Connection) {
+        val client = connection.client
         try {
             client.tcpNoDelay = true
             client.keepAlive = true
@@ -179,7 +305,7 @@ class Socks5ProxyServer internal constructor(
             }
 
             val peer = try {
-                connectToTarget(host, targetPort)
+                connectToTarget(connection, host, targetPort)
             } catch (e: IOException) {
                 sendFailure(output, when (e) {
                     is ConnectException -> 0x05
@@ -189,7 +315,6 @@ class Socks5ProxyServer internal constructor(
                 })
                 return
             }
-            upstream = peer
 
             val address = peer.localAddress.address
             val type = if (address.size == 4) 0x01 else 0x04
@@ -203,45 +328,32 @@ class Socks5ProxyServer internal constructor(
             // direction reached EOF*. Idle but fully open TCP stays alive.
             client.soTimeout = readPollMs
             peer.soTimeout = readPollMs
-            activeCounter.incrementAndGet()
-            try {
-                val uplinkDoneAt = AtomicLong(0L)
-                val downlinkDoneAt = AtomicLong(0L)
-                val responsePump = workers.submit {
+            if (!beginRelay(connection)) return
+            val uplinkDoneAt = AtomicLong(0L)
+            val downlinkDoneAt = AtomicLong(0L)
+            if (!submitOwned(connection) {
                     try {
                         copy(peer, client, downlinkCounter, uplinkDoneAt)
                     } finally {
                         downlinkDoneAt.set(System.nanoTime())
                         try { client.shutdownOutput() } catch (_: IOException) { }
                     }
-                }
-                try {
-                    copy(client, peer, uplinkCounter, downlinkDoneAt)
-                } finally {
-                    uplinkDoneAt.set(System.nanoTime())
-                    try { peer.shutdownOutput() } catch (_: IOException) { }
-                }
-                try {
-                    responsePump.get()
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                } catch (_: java.util.concurrent.ExecutionException) {
-                    // Peer closed during shutdown/transfer.
-                }
+                }) return
+            try {
+                copy(client, peer, uplinkCounter, downlinkDoneAt)
             } finally {
-                activeCounter.decrementAndGet()
+                uplinkDoneAt.set(System.nanoTime())
+                try { peer.shutdownOutput() } catch (_: IOException) { }
             }
         } catch (_: IOException) {
             // Connections may disappear normally at any point during SOCKS negotiation.
-        } finally {
-            if (upstream != null) closeTracked(upstream)
         }
     }
 
     /** DNS is resolved on Android; try all returned IPs (IPv6/IPv4 fallback).
      *  DNS lookup itself uses Android's resolver and is not covered by TCP timeout.
      */
-    private fun connectToTarget(host: String, port: Int): Socket {
+    private fun connectToTarget(connection: Connection, host: String, port: Int): Socket {
         val addresses = InetAddress.getAllByName(host)
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(connectTimeoutMs.toLong())
         var last: IOException? = null
@@ -249,8 +361,12 @@ class Socks5ProxyServer internal constructor(
             val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
             if (remainingMs <= 0L) break
             val peer = Socket()
-            openSockets.add(peer)
+            if (!attachPeer(connection, peer)) {
+                closeQuietly(peer)
+                throw SocketException("SOCKS server stopped")
+            }
             try {
+                beforePeerConnect?.invoke()
                 if (!running) throw SocketException("SOCKS server stopped")
                 peer.tcpNoDelay = true
                 peer.keepAlive = true
@@ -260,11 +376,11 @@ class Socks5ProxyServer internal constructor(
                 return peer
             } catch (e: IOException) {
                 last = e
-                closeTracked(peer)
+                discardPeer(connection, peer)
                 if (!running) throw e
             } catch (e: Exception) {
                 // The upstream may not yet have been handed to handleClient().
-                closeTracked(peer)
+                discardPeer(connection, peer)
                 throw e
             }
         }
@@ -307,19 +423,48 @@ class Socks5ProxyServer internal constructor(
         output.flush()
     }
 
-    private fun closeTracked(socket: Socket) {
-        openSockets.remove(socket)
+    private fun closeQuietly(socket: Socket) {
         try { socket.close() } catch (_: IOException) { }
     }
 
-    @Synchronized
     override fun close() {
-        running = false
-        try { listener?.close() } catch (_: IOException) { }
-        listener = null
-        openSockets.toList().forEach(::closeTracked)
-        workers.shutdownNow()
-        acceptThread?.interrupt()
-        acceptThread = null
+        val (server, snapshot) = synchronized(registryLock) {
+            if (sealed) return
+            sealed = true
+            running = false
+            val bound = listener
+            listener = null
+            bound to connections.toList()
+        }
+        try {
+            try { server?.close() } catch (_: IOException) { }
+            snapshot.forEach(::requestClose)
+            workers.shutdownNow().forEach { task ->
+                (task as? OwnedTask)?.discard()
+            }
+        } finally {
+            synchronized(registryLock) { shutdownComplete = true }
+        }
+    }
+
+    /**
+     * Call from a background owner after close(). False means cleanup has
+     * not been confirmed; do not interpret it as permission to replace us.
+     */
+    internal fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean {
+        val deadline = System.nanoTime() + unit.toNanos(timeout)
+        val thread = synchronized(registryLock) { acceptThread }
+        if (thread != null && thread.isAlive) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0L) return false
+            TimeUnit.NANOSECONDS.timedJoin(thread, remaining)
+            if (thread.isAlive) return false
+        }
+        val remaining = (deadline - System.nanoTime()).coerceAtLeast(0L)
+        if (!workers.awaitTermination(remaining, TimeUnit.NANOSECONDS)) return false
+        return synchronized(registryLock) {
+            sealed && shutdownComplete && !starting && connections.isEmpty() &&
+                acceptThread?.isAlive != true
+        }
     }
 }

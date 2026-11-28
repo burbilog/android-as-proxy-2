@@ -96,7 +96,7 @@ class Socks5ProxyServerTest {
             client.getOutputStream().write(byteArrayOf(5, 1))
             assertEquals(-1, client.getInputStream().read())
         }
-        // Socket EOF and semaphore release can occur a few instructions apart.
+        // Socket EOF and registry finalization can occur a few instructions apart.
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
         var reused = false
         while (!reused && System.nanoTime() < deadline) {
@@ -191,8 +191,8 @@ class Socks5ProxyServerTest {
         connect(proxy, "127.0.0.1", server.localPort, domain = false).use { client ->
             client.shutdownOutput()
             val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            while (System.nanoTime() < limit && proxy.activeConnections > 0) Thread.sleep(25)
-            assertEquals("Stalled half-closed stream must free SOCKS slot", 0, proxy.activeConnections)
+            while (System.nanoTime() < limit && proxy.admittedConnections > 0) Thread.sleep(25)
+            assertEquals("Stalled half-closed stream must free SOCKS slot", 0, proxy.admittedConnections)
         }
         peerThread.join(4_000)
         assertFalse(peerThread.isAlive)
@@ -204,17 +204,18 @@ class Socks5ProxyServerTest {
             onConnectionLimit = { synchronized(warnings) { warnings.add(it) } })
             .also { it.start(); proxies.add(it) }
         Socket("127.0.0.1", proxy.boundPort).use { first ->
-            // Hold the only semaphore slot in the 15-second SOCKS handshake.
+            // Hold the only registry slot in the 15-second SOCKS handshake.
             first.soTimeout = 2_000
             val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-            while (System.nanoTime() < limit && proxy.activeConnections != 0) Thread.sleep(10)
+            while (System.nanoTime() < limit && proxy.admittedConnections != 1) Thread.sleep(10)
+            assertEquals(1, proxy.admittedConnections)
             Socket("127.0.0.1", proxy.boundPort).use { second ->
                 second.soTimeout = 2_000
                 val byte = second.getInputStream().read()
                 assertEquals("Over-capacity connection must be closed", -1, byte)
             }
             assertEquals(1L, proxy.rejectedConnections)
-            assertEquals(listOf(1L), synchronized(warnings) { warnings.toList() })
+            awaitCondition { synchronized(warnings) { warnings.toList() == listOf(1L) } }
         }
     }
 
@@ -260,7 +261,7 @@ class Socks5ProxyServerTest {
                     Thread.sleep(10)
                 assertEquals(0, proxy.activeConnections)
                 assertTrue(firstWorkerDone.await(5, TimeUnit.SECONDS))
-                // The worker's finally must have returned the semaphore slot.
+                // The worker's finally must have returned the registry slot.
                 Socket("127.0.0.1", proxy.boundPort).use { client ->
                     client.soTimeout = 5_000
                     client.getOutputStream().write(byteArrayOf(5, 1, 0))
@@ -338,6 +339,161 @@ class Socks5ProxyServerTest {
         } finally {
             echoServer.close()
             executor.shutdownNow()
+        }
+    }
+
+    private fun awaitCondition(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!condition() && System.nanoTime() < deadline) Thread.sleep(10)
+        assertTrue("Condition did not become true", condition())
+    }
+
+    // Simulate a worker that does not immediately respond to interruption.
+    // Still bounded so a failing assertion cannot leave a test thread forever.
+    private fun awaitGate(gate: CountDownLatch) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (gate.count != 0L) {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0L) error("Test gate timed out")
+            try {
+                if (!gate.await(remaining, TimeUnit.NANOSECONDS)) error("Test gate timed out")
+            } catch (_: InterruptedException) { }
+        }
+    }
+
+    @Test fun shutdownBetweenAcceptAndAdmissionCannotOrphanClient() {
+        val accepted = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val proxy = Socks5ProxyServer(port = 0, maxConnections = 1,
+            beforeAdmission = {
+                accepted.countDown()
+                awaitGate(release)
+            }).also { it.start(); proxies.add(it) }
+
+        Socket("127.0.0.1", proxy.boundPort).use { client ->
+            client.soTimeout = 5_000
+            try {
+                assertTrue(accepted.await(5, TimeUnit.SECONDS))
+                proxy.close()
+                assertEquals(0, proxy.admittedConnections)
+                assertFalse("Accepted socket still belongs to accept loop",
+                    proxy.awaitTermination(50, TimeUnit.MILLISECONDS))
+            } finally {
+                release.countDown()
+            }
+            assertEquals(-1, client.getInputStream().read())
+            assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals(0, proxy.admittedConnections)
+            assertEquals(0L, proxy.rejectedConnections)
+        }
+    }
+
+    @Test fun shutdownAfterPeerRegistrationPreventsLateConnectAndRetainsSlot() {
+        val registered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { target ->
+            val proxy = Socks5ProxyServer(port = 0, maxConnections = 1,
+                beforePeerConnect = {
+                    registered.countDown()
+                    awaitGate(release)
+                }).also { it.start(); proxies.add(it) }
+            Socket("127.0.0.1", proxy.boundPort).use { client ->
+                client.soTimeout = 5_000
+                try {
+                    client.getOutputStream().write(byteArrayOf(5, 1, 0))
+                    val input = DataInputStream(client.getInputStream())
+                    assertArrayEquals(byteArrayOf(5, 0), ByteArray(2).also(input::readFully))
+                    client.getOutputStream().write(byteArrayOf(5, 1, 0, 1, 127, 0, 0, 1,
+                        (target.localPort ushr 8).toByte(), target.localPort.toByte()))
+                    assertTrue(registered.await(5, TimeUnit.SECONDS))
+                    proxy.close()
+                    assertEquals(-1, input.read())
+                    assertEquals("Worker has not exited yet", 1, proxy.admittedConnections)
+                    assertFalse(proxy.awaitTermination(50, TimeUnit.MILLISECONDS))
+                } finally {
+                    release.countDown()
+                }
+                assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
+                assertEquals(0, proxy.admittedConnections)
+                target.soTimeout = 200
+                try {
+                    target.accept().close()
+                    fail("Shutdown allowed a late target connection")
+                } catch (_: java.net.SocketTimeoutException) { }
+            }
+        }
+    }
+
+    @Test fun shutdownAccountsForQueuedHandlerThatNeverStarts() {
+        val occupied = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val executor = ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>()
+        )
+        executor.execute {
+            occupied.countDown()
+            awaitGate(release)
+        }
+        val proxy = Socks5ProxyServer(port = 0, maxConnections = 1,
+            workerExecutor = executor).also { it.start(); proxies.add(it) }
+        try {
+            assertTrue(occupied.await(5, TimeUnit.SECONDS))
+            Socket("127.0.0.1", proxy.boundPort).use { client ->
+                client.soTimeout = 5_000
+                awaitCondition { executor.queue.size == 1 && proxy.admittedConnections == 1 }
+                proxy.close()
+                assertEquals(-1, client.getInputStream().read())
+                assertEquals(0, proxy.admittedConnections)
+                assertFalse("Executor still has a running task",
+                    proxy.awaitTermination(50, TimeUnit.MILLISECONDS))
+            }
+        } finally {
+            release.countDown()
+            proxy.close()
+        }
+        assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
+    }
+
+    @Test fun slotStaysOccupiedUntilLastRelayTaskActuallyExits() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val runs = AtomicInteger()
+        val executor = object : ThreadPoolExecutor(
+            0, 2, 60L, TimeUnit.SECONDS, SynchronousQueue<Runnable>()
+        ) {
+            override fun beforeExecute(t: Thread, r: Runnable) {
+                super.beforeExecute(t, r)
+                if (runs.incrementAndGet() == 2) {
+                    entered.countDown()
+                    awaitGate(release)
+                }
+            }
+        }
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { target ->
+            target.soTimeout = 5_000
+            val proxy = Socks5ProxyServer(port = 0, maxConnections = 1,
+                workerExecutor = executor).also { it.start(); proxies.add(it) }
+            try {
+                connect(proxy, "127.0.0.1", target.localPort, false).use { client ->
+                    target.accept().use { peer ->
+                        peer.soTimeout = 5_000
+                        assertTrue(entered.await(5, TimeUnit.SECONDS))
+                        client.shutdownOutput()
+                        assertEquals(-1, peer.getInputStream().read())
+                        proxy.close()
+                        proxy.close() // Repeated close must not release the slot twice.
+                        assertEquals(-1, client.getInputStream().read())
+                        assertEquals(1, proxy.admittedConnections)
+                        assertFalse(proxy.awaitTermination(50, TimeUnit.MILLISECONDS))
+                    }
+                }
+            } finally {
+                release.countDown()
+                proxy.close()
+            }
+            assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals(0, proxy.admittedConnections)
+            assertEquals(0, proxy.activeConnections)
         }
     }
 }
