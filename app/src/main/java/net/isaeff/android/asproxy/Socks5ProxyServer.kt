@@ -468,7 +468,8 @@ class Socks5ProxyServer internal constructor(
             if (!enterPhase(connection, Phase.RESOLVING)) return
             val peer = try {
                 val addresses = if (literal != null) arrayOf(literal)
-                    else dnsResolver.resolve(checkNotNull(host), dnsTimeoutMs)
+                    else dnsResolver.resolve(checkNotNull(host), dnsTimeoutMs, deadlineClock = nowNs,
+                        cancelled = { synchronized(registryLock) { sealed || connection.closing } })
                 if (!enterPhase(connection, Phase.CONNECTING)) return
                 connectToTarget(connection, addresses, targetPort)
             } catch (e: IOException) {
