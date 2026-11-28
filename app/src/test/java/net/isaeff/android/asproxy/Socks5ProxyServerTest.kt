@@ -185,7 +185,7 @@ class Socks5ProxyServerTest {
             }
         }.apply { isDaemon = true; start() }
         val proxy = Socks5ProxyServer(port = 0, maxConnections = 1,
-            halfCloseIdleMs = 300L, readPollMs = 100).also {
+            halfCloseIdleMs = 300L, scanIntervalMs = 50L).also {
                 it.start(); proxies.add(it)
             }
         connect(proxy, "127.0.0.1", server.localPort, domain = false).use { client ->
@@ -551,6 +551,145 @@ class Socks5ProxyServerTest {
                 target.accept().close()
                 fail("Late DNS result initiated a connection")
             } catch (_: java.net.SocketTimeoutException) { }
+        }
+    }
+
+    @Test fun absoluteHandshakeDeadlineCannotBeExtendedByTrickleInput() {
+        val clock = java.util.concurrent.atomic.AtomicLong(0)
+        val proxy = Socks5ProxyServer(port = 0, maxConnections = 1,
+            handshakeTimeoutMs = 15_000, scanIntervalMs = 20,
+            nowNs = clock::get).also { it.start(); proxies.add(it) }
+        Socket("127.0.0.1", proxy.boundPort).use { client ->
+            client.soTimeout = 5000
+            val input = DataInputStream(client.getInputStream())
+            val output = client.getOutputStream()
+            output.write(byteArrayOf(5, 1, 0))
+            assertArrayEquals(byteArrayOf(5, 0), ByteArray(2).also(input::readFully))
+            clock.set(TimeUnit.SECONDS.toNanos(10))
+            output.write(5) // Beginning of CONNECT request; still incomplete.
+            clock.set(TimeUnit.SECONDS.toNanos(16))
+            assertEquals(-1, input.read())
+            awaitCondition { proxy.admittedConnections == 0 }
+            assertEquals(1L, proxy.terminationCount(Socks5ProxyServer.CloseReason.HANDSHAKE_TIMEOUT))
+        }
+    }
+
+    @Test fun fullyOpenIdleRelaySurvivesElapsedClockJump() {
+        val clock = java.util.concurrent.atomic.AtomicLong(0)
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { target ->
+            target.soTimeout = 5000
+            val proxy = Socks5ProxyServer(port = 0, maxConnections = 1,
+                scanIntervalMs = 20, halfCloseIdleMs = 300,
+                nowNs = clock::get).also { it.start(); proxies.add(it) }
+            connect(proxy, "127.0.0.1", target.localPort, false).use { client ->
+                target.accept().use { peer ->
+                    peer.soTimeout = 5000
+                    awaitCondition { proxy.activeConnections == 1 }
+                    // No write can be in flight after delivery of the CONNECT reply.
+                    clock.set(TimeUnit.HOURS.toNanos(12))
+                    Thread.sleep(100)
+                    client.getOutputStream().write(42)
+                    assertEquals(42, peer.getInputStream().read())
+                    peer.getOutputStream().write(17)
+                    assertEquals(17, client.getInputStream().read())
+                }
+            }
+        }
+    }
+
+    @Test fun peerResetClosesSiblingWithoutWaitingForHalfCloseDeadline() {
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { target ->
+            target.soTimeout = 5000
+            val proxy = Socks5ProxyServer(port = 0, maxConnections = 1,
+                halfCloseIdleMs = 180_000L, scanIntervalMs = 50)
+                .also { it.start(); proxies.add(it) }
+            connect(proxy, "127.0.0.1", target.localPort, false).use { client ->
+                target.accept().use { peer ->
+                    peer.soTimeout = 5000
+                    client.getOutputStream().write(1)
+                    assertEquals(1, peer.getInputStream().read())
+                    peer.setSoLinger(true, 0)
+                }
+                try {
+                    assertEquals(-1, client.getInputStream().read())
+                } catch (e: java.net.SocketException) {
+                    // A reset rather than EOF is also valid after aborting.
+                }
+                awaitCondition { proxy.admittedConnections == 0 }
+                assertEquals(1L, proxy.terminationCount(Socks5ProxyServer.CloseReason.READ_ERROR) +
+                    proxy.terminationCount(Socks5ProxyServer.CloseReason.WRITE_ERROR))
+            }
+        }
+    }
+
+    @Test fun realBlockedWriteIsClosedAndSlotReturns() {
+        ServerSocket().use { target ->
+            target.receiveBufferSize = 4096
+            target.bind(java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+            target.soTimeout = 5000
+            val proxy = Socks5ProxyServer(port = 0, maxConnections = 1,
+                writeStallMs = 500, scanIntervalMs = 25)
+                .also { it.start(); proxies.add(it) }
+            connect(proxy, "127.0.0.1", target.localPort, false).use { client ->
+                target.accept().use { peer ->
+                    // Do not read or half-close. Fill real TCP buffers; the
+                    // scanner must close a blocked write, not merely an idle read.
+                    peer.receiveBufferSize = 4096
+                    val sender = Thread {
+                        try {
+                            val buffer = ByteArray(64 * 1024)
+                            repeat(1024) { client.getOutputStream().write(buffer) }
+                        } catch (_: java.io.IOException) { }
+                    }.apply { isDaemon = true; start() }
+                    try {
+                        awaitCondition { proxy.admittedConnections == 0 }
+                        assertEquals(1L, proxy.terminationCount(Socks5ProxyServer.CloseReason.WRITE_STALL))
+                    } finally {
+                        client.close()
+                        sender.join(5000)
+                    }
+                    assertFalse("Sender still blocked", sender.isAlive)
+                }
+            }
+            proxy.close()
+            assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun fullCapacityRelayAndRepeatedWorkerHandoff() {
+        ServerSocket(0, 128, InetAddress.getByName("127.0.0.1")).use { target ->
+            target.soTimeout = 5000
+            val proxy = Socks5ProxyServer(port = 0, maxConnections = 64)
+                .also { it.start(); proxies.add(it) }
+            repeat(3) {
+                val clients = mutableListOf<Socket>()
+                val peers = mutableListOf<Socket>()
+                try {
+                    repeat(64) {
+                        clients.add(connect(proxy, "127.0.0.1", target.localPort, false))
+                        peers.add(target.accept().apply { soTimeout = 5000 })
+                    }
+                    assertEquals(64, proxy.admittedConnections)
+                    for (index in clients.indices) {
+                        clients[index].getOutputStream().write(index)
+                        peers[index].getOutputStream().write(index)
+                    }
+                    for (index in clients.indices) {
+                        assertEquals(index, peers[index].getInputStream().read())
+                        assertEquals(index, clients[index].getInputStream().read())
+                        clients[index].shutdownOutput()
+                        peers[index].shutdownOutput()
+                    }
+                } finally {
+                    clients.forEach { it.close() }
+                    peers.forEach { it.close() }
+                }
+                awaitCondition { proxy.admittedConnections == 0 }
+            }
+            assertEquals(0L, proxy.rejectedConnections)
+            assertEquals(0L, proxy.terminationCount(Socks5ProxyServer.CloseReason.WORKER_REJECTED))
+            proxy.close()
+            assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
         }
     }
 }
