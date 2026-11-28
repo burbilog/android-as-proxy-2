@@ -123,7 +123,7 @@ internal class BoundedDnsResolver(
         return request.result ?: throw IOException("DNS lookup returned no result")
     }
 
-    private fun detach(request: Request) = synchronized(lock) {
+    private fun detach(request: Request): Unit = synchronized(lock) {
         if (request in pending) request.detached = true
     }
 
