@@ -59,8 +59,15 @@ internal class BoundedDnsResolver(
     }
 
     @Throws(IOException::class)
-    fun resolve(host: String, timeoutMs: Long): Array<InetAddress> {
+    fun resolve(
+        host: String, timeoutMs: Long,
+        deadlineClock: () -> Long = nowNs,
+        cancelled: () -> Boolean = { false }
+    ): Array<InetAddress> {
         require(timeoutMs > 0)
+        if (cancelled()) throw SocketException("DNS wait cancelled")
+        val started = deadlineClock()
+        val budget = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         val request = Request(host, nowNs())
         synchronized(lock) {
             if (pending.size >= capacity) {
@@ -78,20 +85,34 @@ internal class BoundedDnsResolver(
             }
             throw SocketException("DNS worker budget exhausted")
         }
-        val remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMs) - (nowNs() - request.startedNs)
         try {
-            if (remaining <= 0L || !request.done.await(remaining, TimeUnit.NANOSECONDS) ||
-                nowNs() - request.startedNs >= TimeUnit.MILLISECONDS.toNanos(timeoutMs)) {
-                synchronized(lock) {
-                    timeouts++
-                    if (request in pending) request.detached = true
+            // The cancellation predicate belongs only to this waiting caller.
+            // Short bounded waits also recheck elapsed time after device sleep.
+            while (true) {
+                if (cancelled()) {
+                    detach(request)
+                    throw SocketException("DNS wait cancelled")
                 }
-                throw SocketTimeoutException("DNS deadline expired")
+                val remaining = budget - (deadlineClock() - started)
+                if (remaining <= 0L) {
+                    synchronized(lock) {
+                        timeouts++
+                        if (request in pending) request.detached = true
+                    }
+                    throw SocketTimeoutException("DNS deadline expired")
+                }
+                if (request.done.await(
+                        minOf(remaining, TimeUnit.MILLISECONDS.toNanos(250)), TimeUnit.NANOSECONDS)) {
+                    if (cancelled()) throw SocketException("DNS wait cancelled")
+                    if (deadlineClock() - started >= budget) {
+                        synchronized(lock) { timeouts++ }
+                        throw SocketTimeoutException("DNS deadline expired")
+                    }
+                    break
+                }
             }
         } catch (_: InterruptedException) {
-            synchronized(lock) {
-                if (request in pending) request.detached = true
-            }
+            detach(request)
             Thread.currentThread().interrupt()
             throw SocketException("DNS wait interrupted")
         }
@@ -100,6 +121,10 @@ internal class BoundedDnsResolver(
             throw IOException("DNS lookup failed", it)
         }
         return request.result ?: throw IOException("DNS lookup returned no result")
+    }
+
+    private fun detach(request: Request) = synchronized(lock) {
+        if (request in pending) request.detached = true
     }
 
     private fun perform(request: Request) {
@@ -119,5 +144,6 @@ internal class BoundedDnsResolver(
     companion object {
         // Shared across services and generations; never replaced on reconnect.
         val user = BoundedDnsResolver(8)
+        val ssh = BoundedDnsResolver(1)
     }
 }
