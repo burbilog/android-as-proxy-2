@@ -228,6 +228,40 @@ class A1ConnectionDetailsUiTest {
         assertTrue("Public SSH fingerprint must be full SHA256", hostFingerprint.length > 40)
         assertEquals("Public identity must match persisted SSH account", "aap2p$id", profile.username)
 
+        // Keep the original one-screen identity view; extended diagnostics
+        // are separately scrollable and export only structured history.
+        val privateCanary = "rc3-legacy-log-must-not-be-exported"
+        AAPLog.append(privateCanary)
+        composeRule.onNodeWithTag("rc3-open-diagnostics").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("rc3-transport-diagnostics").assertIsDisplayed()
+        composeRule.waitUntil(10_000) {
+            runCatching {
+                composeRule.onNodeWithTag("rc3-live-diagnostics")
+                    .fetchSemanticsNode().config[SemanticsProperties.Text].single().text
+                    .contains("End-to-end availability: not measured")
+            }.getOrDefault(false)
+        }
+        composeRule.onNodeWithTag("rc3-copy-diagnostics").assertIsDisplayed().performClick()
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+        var copied = ""
+        composeRule.waitUntil(10_000) {
+            composeRule.runOnUiThread {
+                copied = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+            }
+            copied.startsWith("AAP2 transport diagnostics")
+        }
+        assertTrue(copied.contains("End-to-end availability: not measured"))
+        assertTrue(copied.contains("User DNS outstanding="))
+        assertTrue(copied.contains("Recent structured history"))
+        assertTrue(copied.toByteArray(Charsets.UTF_8).size <= DiagnosticReport.REPORT_BYTES)
+        assertFalse(copied.contains(privateCanary))
+        assertFalse(copied.contains(profile.username))
+        assertFalse(copied.contains(hostFingerprint))
+        assertFalse(copied.contains(phoneFingerprint))
+        composeRule.runOnUiThread { clipboard.clearPrimaryClip() }
+        composeRule.onNodeWithTag("rc3-transport-close").performClick()
+        composeRule.onNodeWithTag("a1-details-id").assertTextEquals("ID: $id")
+
         // Simulate a retry state in the shared UI flow WITHOUT touching the
         // actual foreground service or interrupting the real E2E SSH tunnel.
         val previousState = ConnectionStateHolder.connectionState.value
