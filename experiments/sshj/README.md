@@ -25,9 +25,54 @@ A passing stage does not establish reliability of subsequent stages.
 The JSch baseline is expected to fail at least one half-close order;
 a different baseline is evidence to investigate, not proof of migration.
 
-Other candidates: ConnectBot cbssh (Kotlin, newer library used by
-ConnectBot; inspect API stability, forwarding and Keystore first),
-Apache MINA SSHD (default NIO2 EOF and Android support concerns),
-native libssh/libssh2 (JNI/ABI/Keystore maintenance burden).
-SSHJ is first to qualify; no alternative is selected by source review
-alone. Stop and report a failed mandatory gate rather than weaken it.
+## Recorded evidence and candidate order
+
+Stage 1 passed at commit `a26393dcb906f1c6fc8a796a97aea2b27f633c74`
+([CI run 46308140893](https://github.com/burbilog/android-as-proxy-2/actions/runs/46308140893)).
+Stock SSHJ passed ordinary echo and both EOF orders at client and target.
+JSch passed echo and client-first in this direct JVM fixture but failed
+target-first (target EOF before request data). This does not contradict
+the two failures in the separate Android/SOCKS R14 test. Stage 1 alone
+does not establish Android compatibility or bounded cleanup.
+
+Stage 2 initial fixture adds SSHJ only to the instrumentation classpath,
+reuses a real approved P-256 Android Keystore key after A1 enrollment,
+checks a wrong and correct host pin, then attempts public-key auth with
+the existing non-exportable private key handle. The test disables forced
+BC registration within its disposable process and restricts negotiation
+to a modern P-256/AES-CTR/HMAC-SHA256 suite for this fixture; it is not a
+final production algorithm policy. It does not replace enrollment or
+exercise SSHJ Direct Boot yet. Await actual Android CI results.
+
+Compare both stock socket forwarding and direct ConnectListener in
+subsequent stages. Direct admission must reserve a slot before confirm,
+reject excess requests and late channels, preserve directional EOF,
+and bound actual library threads and buffers under bursts of 128, 256
+and 512 attempts while 64 established connections remain usable.
+
+Maintainer-approved candidate order:
+1. Qualify SSHJ without patching upstream.
+2. If unsuitable, discuss a narrowly scoped JSch half-close correction
+   with upstream before committing to a dependency fork. Prefer an
+   accepted upstream release; do not assume review/merge/release dates.
+3. Evaluate ConnectBot cbssh maturity and actual compatibility.
+4. Native libssh/libssh2 or Go only if justified by evidence.
+
+JSch upstream evidence (reviewed 2026-11-30): external PRs #1108 and
+#1145 were merged after approximately two months and one month,
+respectively. #1190 and #1178 remain open after more than a month.
+Issue #1133 explicitly disclosed LLM-assisted, human-verified analysis;
+a contributor provided a fix in #1134, released in 2.28.8. In #1201,
+#1190 and #1234 a contributor explicitly requested disclosure of LLM
+use and model names. #1234 disclosed model-written changes and remains
+open; #1178 explicitly says generated with Claude Code and remains open.
+This supports honest disclosure and reproducible tests, but does not
+establish that upstream accepts model-authored patches. Ask maintainers
+about acceptance and preferred scope before submitting one. No upstream
+issue, PR, or fork is created by this experiment.
+
+cbssh is an actively developed Kotlin library (0.6.9 released
+2026-11-12); its 0.x version is not by itself evidence of unreliability,
+nor does recent activity establish long-term forwarding maturity.
+Check actual release history, adopters, API stability, resource limits,
+Keystore and reverse forwarding before choosing it.
