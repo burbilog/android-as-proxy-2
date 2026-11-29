@@ -2,7 +2,6 @@ package net.isaeff.android.asproxy
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -46,21 +45,28 @@ internal fun CopyDiagnosticsButton(modifier: Modifier = Modifier) {
             scope.launch {
                 try {
                     val report = withContext(Dispatchers.IO) { DiagnosticReport.copyReport(context) }
-                    val clipboard = context.getSystemService(ClipboardManager::class.java)
-                        ?: error("Clipboard unavailable")
-                    val clip = ClipData.newPlainText("AAP2 diagnostics", report)
-                    // Suppress clipboard previews on newer Android versions.
-                    if (android.os.Build.VERSION.SDK_INT >= 33) {
-                        clip.description.extras = android.os.PersistableBundle().apply {
-                            putBoolean("android.content.extra.IS_SENSITIVE", true)
+                    // The composition coroutine context may use a test
+                    // dispatcher. Android clipboard and Toast operations
+                    // explicitly require the platform main thread.
+                    withContext(Dispatchers.Main.immediate) {
+                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                            ?: error("Clipboard unavailable")
+                        val clip = ClipData.newPlainText("AAP2 diagnostics", report)
+                        // Suppress clipboard previews on newer Android versions.
+                        if (android.os.Build.VERSION.SDK_INT >= 33) {
+                            clip.description.extras = android.os.PersistableBundle().apply {
+                                putBoolean("android.content.extra.IS_SENSITIVE", true)
+                            }
                         }
+                        clipboard.setPrimaryClip(clip)
+                        Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
                     }
-                    clipboard.setPrimaryClip(clip)
-                    Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    Toast.makeText(context, "Could not copy diagnostics", Toast.LENGTH_SHORT).show()
+                    withContext(Dispatchers.Main.immediate) {
+                        Toast.makeText(context, "Could not copy diagnostics", Toast.LENGTH_SHORT).show()
+                    }
                 } finally { copying = false }
             }
         }
