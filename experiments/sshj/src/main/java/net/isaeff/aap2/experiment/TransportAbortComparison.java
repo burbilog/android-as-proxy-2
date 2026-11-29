@@ -43,8 +43,10 @@ public final class TransportAbortComparison {
         if (!ok) throw new AssertionError(message);
     }
 
-    private static final class OwnedFactory extends SocketFactory {
-        final Socket socket = new Socket();
+    static final class OwnedFactory extends SocketFactory {
+        final Socket socket;
+        OwnedFactory() { this(new Socket()); }
+        OwnedFactory(Socket socket) { this.socket = socket; }
         final AtomicBoolean issued = new AtomicBoolean();
 
         @Override public Socket createSocket() throws IOException {
