@@ -230,13 +230,11 @@ internal class KeystoreSshTunnelManager(
                     else SshFailurePolicy.classify(
                         e.javaClass.simpleName, e.message, e is JSchException, rejected)
                     val action = retrySequence.next(classified)
-                    val phase = gen.currentPhase
+                    val phase = gen.failurePhase
                     val code = when (phase) {
                         TransportGeneration.Phase.READY -> Code.SSH_DISCONNECTED
                         TransportGeneration.Phase.FORWARDING -> Code.SSH_FORWARD_FAILED
-                        else -> if (gen.stopReason == TransportGeneration.StopReason.SSH_LOST ||
-                            gen.stopReason == TransportGeneration.StopReason.NETWORK && phase == TransportGeneration.Phase.STOPPING)
-                            Code.SSH_DISCONNECTED else Code.SSH_CONNECT_FAILED
+                        else -> Code.SSH_CONNECT_FAILED
                     }
                     DiagnosticEvents.event(code, gen.id, Severity.WARN,
                         Field.symbol(Key.PHASE, phase),
