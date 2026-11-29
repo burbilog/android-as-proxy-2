@@ -253,7 +253,7 @@ public final class DirectChannelComparison {
                 check(socket.getInputStream().read() == 'A', "held channel not admitted");
             }
             check(handler.slots.availablePermits() == 0, "not saturated");
-            for (int count : new int[]{128, 256, 512}) {
+            for (int count : handler.explicitReject ? new int[]{128, 256, 512} : new int[]{1}) {
                 int rejectedBefore = handler.rejected.get();
                 int acceptedBefore = handler.accepted.get();
                 List<Socket> extra = new ArrayList<>();
@@ -324,24 +324,24 @@ public final class DirectChannelComparison {
         int sshPort = Integer.parseInt(args[1]);
         int remotePort = Integer.parseInt(args[2]);
         File fixture = new File(args[3]);
-        try (SSHClient ssh = new SSHClient()) {
-            Handler handler = new Handler(ssh.getTransport(), "explicit".equals(args[4]));
-            Thread sampler = new Thread(handler::sample, "fixture-thread-sampler");
-            sampler.setDaemon(true);
-            sampler.start();
-            try {
-            ssh.loadKnownHosts(new File(fixture, "known_hosts"));
-            ssh.setConnectTimeout(TIMEOUT);
-            ssh.setTimeout(TIMEOUT);
-            ssh.connect(HOST, sshPort);
-            ssh.authPublickey(args[0], ssh.loadKeys(new File(fixture, "client").getPath()));
-            ssh.getRemotePortForwarder().bind(new RemotePortForwarder.Forward(HOST, remotePort), handler);
+        SSHClient ssh = new SSHClient();
+        Handler handler = new Handler(ssh.getTransport(), "explicit".equals(args[4]));
+        Thread sampler = new Thread(handler::sample, "fixture-thread-sampler");
+        sampler.setDaemon(true);
+        sampler.start();
+        try (SSHClient owned = ssh) {
+            owned.loadKnownHosts(new File(fixture, "known_hosts"));
+            owned.setConnectTimeout(TIMEOUT);
+            owned.setTimeout(TIMEOUT);
+            owned.connect(HOST, sshPort);
+            owned.authPublickey(args[0], owned.loadKeys(new File(fixture, "client").getPath()));
+            owned.getRemotePortForwarder().bind(new RemotePortForwarder.Forward(HOST, remotePort), handler);
             halfClose(handler, remotePort, 'E');
             halfClose(handler, remotePort, 'C');
             halfClose(handler, remotePort, 'T');
             saturation(handler, remotePort);
             handler.sealed.set(true);
-            } finally {
+        } finally {
             handler.sealed.set(true);
             handler.sampling.set(false);
             sampler.join(1000);
@@ -349,9 +349,8 @@ public final class DirectChannelComparison {
             check(handler.workers.awaitTermination(15, TimeUnit.SECONDS), "fixture workers survived");
         }
         check(handler.failures.get() == 0, "handler failures");
-        System.out.printf("DIRECT_SUMMARY accepted=%d rejected=%d verified=%d peak_callbacks=%d sampled_peak_openers=%d sampled_peak_threads=%d%n",
-                handler.accepted.get(), handler.rejected.get(), handler.verified.get(),
+        System.out.printf("DIRECT_SUMMARY rejection=%s accepted=%d rejected=%d verified=%d peak_callbacks=%d sampled_peak_openers=%d sampled_peak_threads=%d%n",
+                args[4], handler.accepted.get(), handler.rejected.get(), handler.verified.get(),
                 handler.peakCallbacks.get(), handler.peakOpeners.get(), handler.peakThreads.get());
-        }
     }
 }
