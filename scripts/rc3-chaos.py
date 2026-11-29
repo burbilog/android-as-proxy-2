@@ -71,6 +71,14 @@ class Target(socketserver.BaseRequestHandler):
                 if mode == b"D":
                     sock.sendall(expected)
                     continue
+                if mode == b"U":
+                    half = size // 2
+                    if exact(sock, half) != expected[:half]:
+                        raise ValueError("partial upload integrity mismatch")
+                    sock.sendall(b"ACK")
+                    event("target_upload_started", op=op, bytes=half)
+                    exact(sock, size - half)
+                    raise ValueError("upload reset fixture unexpectedly completed")
                 data = exact(sock, size)
                 if data != expected:
                     raise ValueError("upload payload mismatch")
@@ -178,6 +186,8 @@ def operation(args, op, mode, size, pause):
                     connect_target(sock, args)
                     if mode == "upload_rst":
                         sock.sendall(HEADER.pack(b"U", op, size) + payload(op, size // 2))
+                        if exact(sock, 3) != b"ACK":
+                            raise ValueError("partial upload not acknowledged")
                         abort(sock)
                     elif mode == "download_rst":
                         sock.sendall(HEADER.pack(b"D", op, size))
