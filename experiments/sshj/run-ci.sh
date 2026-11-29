@@ -97,6 +97,13 @@ else
   echo "QUALIFICATION_ABORT status=failed"
   rc=1
 fi
+# Last test: the temporary packet-drop rules are removed by its EXIT trap.
+if bash run-blackhole.sh "$cp" "$user" "$tmp"; then
+  echo "QUALIFICATION_BLACKHOLE status=passed"
+else
+  echo "QUALIFICATION_BLACKHOLE status=failed"
+  rc=1
+fi
 if (( rc != 0 )); then
   sudo tail -n 100 "$tmp/sshd.log" || true
 fi
