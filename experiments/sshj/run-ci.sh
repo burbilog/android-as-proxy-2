@@ -88,6 +88,15 @@ else
   echo "QUALIFICATION_DIRECT_EXPLICIT status=failed"
   rc=1
 fi
+# Separate process: use only stock channel confirmation and physical
+# socket ownership; no custom rejection packet is involved.
+if timeout 180s java -cp "$cp" net.isaeff.aap2.experiment.TransportAbortComparison \
+    "$user" 21122 21124 "$tmp"; then
+  echo "QUALIFICATION_ABORT status=passed"
+else
+  echo "QUALIFICATION_ABORT status=failed"
+  rc=1
+fi
 if (( rc != 0 )); then
   sudo tail -n 100 "$tmp/sshd.log" || true
 fi
