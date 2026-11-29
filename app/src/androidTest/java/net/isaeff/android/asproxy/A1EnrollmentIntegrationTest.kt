@@ -65,6 +65,50 @@ class A1EnrollmentIntegrationTest {
     // Confirm the Android socket implementation uses tracked Socket.close()
     // when a JSch-style channel stream is closed, not just on the host JVM.
     @Test
+    fun rc3DiagnosticTotalsSurviveGenerationReplacementAndResetOnlyWithSupervisor() {
+        val baseline = LiveTransportDiagnostics.snapshot()
+        assertTrue(baseline.current == null)
+        assertTrue(baseline.supervisorUptimeMs == null)
+        LiveTransportDiagnostics.supervisorStarted()
+        try {
+            repeat(2) { index ->
+                val gen = TransportGeneration(0, android.os.SystemClock::elapsedRealtimeNanos, {})
+                gen.startWatchdog()
+                LiveTransportDiagnostics.started(gen)
+                try {
+                    val factory = gen.startProxy()
+                    factory.createSocket("127.0.0.1", gen.proxy.boundPort).use { client ->
+                        client.soTimeout = 5000
+                        client.getOutputStream().write(byteArrayOf(5, 1, 0))
+                        assertEquals(5, client.getInputStream().read())
+                        assertEquals(0, client.getInputStream().read())
+                        val snapshot = LiveTransportDiagnostics.snapshot()
+                        assertEquals(gen.id, snapshot.current?.id)
+                        assertEquals(index + 1L, snapshot.service.accepted)
+                        assertEquals(baseline.process.accepted + index + 1L, snapshot.process.accepted)
+                    }
+                } finally {
+                    gen.retire(null, 11010)
+                    LiveTransportDiagnostics.retired(gen)
+                }
+                val closed = LiveTransportDiagnostics.snapshot()
+                assertTrue(closed.current == null)
+                assertEquals(index + 1L, closed.service.completed)
+                assertEquals(gen.id, closed.lastRetirement?.generation)
+            }
+        } finally { LiveTransportDiagnostics.supervisorStopped() }
+        LiveTransportDiagnostics.supervisorStarted()
+        try {
+            val fresh = LiveTransportDiagnostics.snapshot()
+            assertEquals(0L, fresh.service.accepted)
+            assertEquals(0L, fresh.serviceAttempts)
+            assertEquals(baseline.process.accepted + 2L, fresh.process.accepted)
+            assertEquals(baseline.processAttempts + 2L, fresh.processAttempts)
+        } finally { LiveTransportDiagnostics.supervisorStopped() }
+        Log.i("AAP2-A1", "RC3_LIVE_DIAGNOSTIC_TOTALS_OK")
+    }
+
+    @Test
     fun rc3DiagnosticHistoryUsesDeviceProtectedNoBackupStorage() {
         val base = context.createDeviceProtectedStorageContext()
         assertTrue(base.isDeviceProtectedStorage)

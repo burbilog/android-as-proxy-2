@@ -55,6 +55,7 @@ class SocksForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         epoch = ++serviceEpoch
+        LiveTransportDiagnostics.serviceCreated(epoch)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(CHANNEL_ID, "AAP 2 proxy", NotificationManager.IMPORTANCE_LOW)
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
@@ -262,6 +263,7 @@ class SocksForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        LiveTransportDiagnostics.serviceDestroyed(epoch)
         destroyed = true
         val retirement = keystoreTunnelManager?.destroy()
         keystoreTunnelManager = null

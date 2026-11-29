@@ -109,7 +109,8 @@ internal class KeystoreSshTunnelManager(
                 }
                 try {
                     coroutineContext.ensureActive()
-                    runLoop()
+                    LiveTransportDiagnostics.supervisorStarted()
+                    try { runLoop() } finally { LiveTransportDiagnostics.supervisorStopped() }
                 } finally {
                     processGate.unlock()
                 }
@@ -148,8 +149,10 @@ internal class KeystoreSshTunnelManager(
                         AAPLog.append("GENERATION_SHUTDOWN_TIMEOUT id=$id")
                     })
                 gen.startWatchdog()
+                LiveTransportDiagnostics.started(gen)
                 var next: Session? = null
                 var hourlyRetry = false
+                var retryAction: SshFailurePolicy.Action? = null
                 var pinned: VerifiedSshHostKey.PinnedClient? = null
                 var loadingIdentity = identity == null
                 try {
@@ -230,6 +233,7 @@ internal class KeystoreSshTunnelManager(
                     else SshFailurePolicy.classify(
                         e.javaClass.simpleName, e.message, e is JSchException, rejected)
                     val action = retrySequence.next(classified)
+                    retryAction = action
                     val phase = gen.failurePhase
                     val code = when (phase) {
                         TransportGeneration.Phase.READY -> Code.SSH_DISCONNECTED
@@ -270,6 +274,7 @@ internal class KeystoreSshTunnelManager(
                     gen.requestStop(TransportGeneration.StopReason.ATTEMPT_ENDED)
                     publishWhileRunning { ConnectionStateHolder.setState(ConnectionState.RETRYING) }
                     gen.retire(next, profile.remotePort)
+                    LiveTransportDiagnostics.retired(gen)
                     totalRx += gen.proxy.bytesFromInternet
                     totalTx += gen.proxy.bytesToInternet
                     synchronized(lifecycleLock) {
@@ -283,11 +288,13 @@ internal class KeystoreSshTunnelManager(
                     // Network notifications never shorten a security retry.
                     DiagnosticEvents.event(Code.SSH_RETRY_SCHEDULED, gen.id, Severity.WARN,
                         Field.number(Key.RETRY_MS, SshFailurePolicy.HOURLY_RETRY_MS))
+                    LiveTransportDiagnostics.retryScheduled(retryAction, SshFailurePolicy.HOURLY_RETRY_MS)
                     delay(SshFailurePolicy.HOURLY_RETRY_MS)
                     continue
                 }
                 DiagnosticEvents.event(Code.SSH_RETRY_SCHEDULED, gen.id, Severity.INFO,
                     Field.number(Key.RETRY_MS, retryMs))
+                LiveTransportDiagnostics.retryScheduled(retryAction, retryMs)
                 val wokeOnNetwork = withTimeoutOrNull(retryMs) { networkAvailable.receive() } != null
                 if (wokeOnNetwork) {
                     retryMs = 5_000L

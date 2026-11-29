@@ -17,6 +17,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.activity.compose.BackHandler
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -113,7 +117,11 @@ internal fun ConnectionDetailsScreen(
     }
     val transferred = "${Formatter.formatShortFileSize(context, traffic.first)} received / " +
         "${Formatter.formatShortFileSize(context, traffic.second)} sent"
-    ConnectionDetailsContent(details, state, transferred, onClose)
+    var showTransport by remember { mutableStateOf(false) }
+    BackHandler(enabled = showTransport) { showTransport = false }
+    if (showTransport) TransportDiagnosticsScreen { showTransport = false }
+    else ConnectionDetailsContent(details, state, transferred, onClose,
+        onDiagnostics = { showTransport = true })
 }
 
 @Composable
@@ -121,7 +129,8 @@ internal fun ConnectionDetailsContent(
     details: ConnectionDetailsInfo,
     state: ConnectionState,
     transferred: String,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onDiagnostics: () -> Unit = {}
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize().testTag("a1-details-screen")) {
         val compact = maxHeight < 630.dp || maxWidth < 350.dp
@@ -139,7 +148,10 @@ internal fun ConnectionDetailsContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("AAP2 · Connection details", style = MaterialTheme.typography.titleMedium)
+                Text("AAP2 · Details", style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = onDiagnostics, modifier = Modifier.testTag("rc3-open-diagnostics")) {
+                    Text("Diagnostics")
+                }
                 TextButton(onClick = onClose, modifier = Modifier.testTag("a1-details-close")) {
                     Text("Close")
                 }
