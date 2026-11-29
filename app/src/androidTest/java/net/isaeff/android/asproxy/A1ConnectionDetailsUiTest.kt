@@ -242,7 +242,7 @@ class A1ConnectionDetailsUiTest {
             }.getOrDefault(false)
         }
         composeRule.onNodeWithTag("rc3-copy-diagnostics").assertIsDisplayed().performClick()
-        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+        val clipboard = requireNotNull(context.getSystemService(android.content.ClipboardManager::class.java))
         var copied = ""
         composeRule.waitUntil(10_000) {
             composeRule.runOnUiThread {
