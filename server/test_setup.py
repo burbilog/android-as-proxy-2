@@ -20,6 +20,173 @@ aap = importlib.util.module_from_spec(spec)
 loader.exec_module(aap)
 
 
+class SocksGreetingTests(unittest.TestCase):
+    def probe_peer(self, reply, timeout=1.0):
+        """Use only a disposable local TCP listener; no sshd or root needed."""
+        import socket
+        import threading
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            listener.settimeout(2)
+            port = listener.getsockname()[1]
+            observed = []
+            errors = []
+
+            def peer():
+                try:
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.settimeout(2)
+                        data = bytearray()
+                        while len(data) < 3:
+                            chunk = conn.recv(3 - len(data))
+                            if not chunk:
+                                break
+                            data.extend(chunk)
+                        observed.append(bytes(data))
+                        reply(conn)
+                except Exception as exc:
+                    errors.append(exc)
+
+            worker = threading.Thread(target=peer, daemon=True)
+            worker.start()
+            result = aap.socks_greeting(port, timeout)
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(observed, [b'\x05\x01\x00'])
+            return result
+
+    def test_success_and_fragmented_response(self):
+        def reply(conn):
+            conn.sendall(b'\x05')
+            conn.sendall(b'\x00')
+        result = self.probe_peer(reply)
+        self.assertEqual(result['status'], 'greeting_ok')
+        self.assertEqual(result['stage'], 'greeting')
+
+    def test_bad_version_and_auth_method(self):
+        for response in (b'\x04\x00', b'\x05\xff', b'\x05\x02'):
+            with self.subTest(response=response):
+                self.assertEqual(self.probe_peer(lambda c: c.sendall(response))['status'],
+                                 'greeting_invalid')
+
+    def test_empty_and_partial_eof(self):
+        for response in (b'', b'\x05'):
+            with self.subTest(response=response):
+                self.assertEqual(self.probe_peer(lambda c: c.sendall(response))['status'],
+                                 'greeting_eof')
+
+    def test_greeting_timeout_after_partial_response(self):
+        def reply(conn):
+            conn.sendall(b'\x05')
+            # Wait for the client to close; no timing-dependent sleeps.
+            self.assertEqual(conn.recv(1), b'')
+        result = self.probe_peer(reply, timeout=0.2)
+        self.assertEqual(result['status'], 'greeting_timeout')
+
+    def test_tcp_refusal_timeout_and_generic_error(self):
+        import socket
+        for error, expected in ((ConnectionRefusedError(), 'tcp_refused'),
+                                (socket.timeout(), 'tcp_timeout'),
+                                (OSError(), 'tcp_error')):
+            with self.subTest(expected=expected), mock.patch.object(aap.socket, 'socket') as factory:
+                factory.return_value.__enter__.return_value.connect.side_effect = error
+                result = aap.socks_greeting(11010)
+                self.assertEqual(result['status'], expected)
+                self.assertEqual(result['stage'], 'tcp')
+
+    def test_total_deadline_is_not_reset_for_each_received_byte(self):
+        with mock.patch.object(aap.time, 'monotonic',
+                               side_effect=[0, 0.1, 0.2, 0.3, 0.4, 0.9, 0.95, 1.1, 1.1]), \
+             mock.patch.object(aap.socket, 'socket') as factory:
+            sock = factory.return_value.__enter__.return_value
+            sock.recv.side_effect = [b'\x05', b'\x00']
+            result = aap.socks_greeting(11010, 1.0)
+            self.assertEqual(result['status'], 'greeting_timeout')
+            self.assertEqual(sock.recv.call_count, 2)
+
+
+class ProbeCommandTests(unittest.TestCase):
+    def invoke(self, record, others=(), listener=None, status='greeting_ok'):
+        out = io.StringIO()
+        args = types.SimpleNamespace(enrollment_id=record['id'], timeout=2.0, json=True)
+        with mock.patch.object(aap, 'require_root'), \
+             mock.patch.object(aap, 'state_lock', return_value=contextlib.nullcontext()), \
+             mock.patch.object(aap, 'read_metadata', return_value=record), \
+             mock.patch.object(aap, 'check_real_identity') as identity, \
+             mock.patch.object(aap, 'all_records', return_value=iter([record, *others])), \
+             mock.patch.object(aap, 'loopback_listeners', return_value=listener), \
+             mock.patch.object(aap, 'socks_greeting', return_value={
+                 'status': status, 'stage': 'greeting', 'elapsed_ms': 7}) as probe, \
+             contextlib.redirect_stdout(out):
+            result = aap.probe_enrollment(args)
+        identity.assert_called_once_with(record, aap.GROUP_PROXY)
+        probe.assert_called_once_with(record['remote_port'], 2.0)
+        return result, json.loads(out.getvalue())
+
+    def test_success_with_unknown_passive_state(self):
+        record = {'id': '000012', 'state': 'approved', 'remote_port': 11010}
+        rc, result = self.invoke(record)
+        self.assertEqual(rc, 0)
+        self.assertEqual(result['status'], 'greeting_ok')
+        self.assertIsNone(result['listener_up'])
+        self.assertFalse(result['end_to_end_verified'])
+        self.assertTrue(result['ok'])
+
+    def test_live_listener_is_not_a_successful_probe(self):
+        record = {'id': '000012', 'state': 'approved', 'remote_port': 11010}
+        rc, result = self.invoke(record, listener={11010}, status='greeting_eof')
+        self.assertEqual(rc, 1)
+        self.assertTrue(result['listener_up'])
+        self.assertFalse(result['ok'])
+
+    def test_revoked_history_does_not_reserve_port(self):
+        record = {'id': '000012', 'state': 'approved', 'remote_port': 11010}
+        other = {'id': '000013', 'state': 'revoked', 'remote_port': 11010}
+        self.assertEqual(self.invoke(record, [other])[0], 0)
+
+    def test_unapproved_removed_or_ambiguous_refused_before_network(self):
+        for state, removed, duplicate in [('active', False, False),
+                                          ('revoked', False, False),
+                                          ('approved', True, False),
+                                          ('approved', False, True)]:
+            record = {'id': '000012', 'state': state, 'remote_port': 11010,
+                      'proxy_removed': removed}
+            other = {'id': '000013', 'state': 'expired', 'remote_port': 11010}
+            with self.subTest(state=state, removed=removed, duplicate=duplicate), \
+                 mock.patch.object(aap, 'require_root'), \
+                 mock.patch.object(aap, 'state_lock', return_value=contextlib.nullcontext()), \
+                 mock.patch.object(aap, 'read_metadata', return_value=record), \
+                 mock.patch.object(aap, 'check_real_identity'), \
+                 mock.patch.object(aap, 'all_records', return_value=iter([record, other] if duplicate else [record])), \
+                 mock.patch.object(aap, 'socks_greeting') as probe:
+                with self.assertRaises(aap.SetupError):
+                    aap.probe_enrollment(types.SimpleNamespace(
+                        enrollment_id=record['id'], timeout=2.0))
+                probe.assert_not_called()
+
+    def test_invalid_deadlines_refused(self):
+        for value in (float('nan'), float('inf'), -1, 0, 31):
+            with mock.patch.object(aap, 'require_root'), \
+                 mock.patch.object(aap, 'state_lock') as lock, \
+                 self.assertRaises(aap.SetupError):
+                aap.probe_enrollment(types.SimpleNamespace(enrollment_id='000012', timeout=value))
+            lock.assert_not_called()
+
+    def test_probe_cli_json_both_flag_positions(self):
+        for argv in (['aap2ctl', '-j', 'probe', '000012', '--timeout', '2'],
+                     ['aap2ctl', 'probe', '000012', '--json', '--timeout', '2']):
+            with mock.patch.object(aap.sys, 'argv', argv), \
+                 mock.patch.object(aap, 'probe_enrollment', return_value=0) as probe:
+                self.assertEqual(aap.main(), 0)
+                args = probe.call_args.args[0]
+                self.assertTrue(args.json)
+                self.assertEqual(args.enrollment_id, '000012')
+                self.assertEqual(args.timeout, 2.0)
+
+
 class AtomicFileTests(unittest.TestCase):
     def test_atomic_file_persists_content_and_syncs_directory(self):
         with tempfile.TemporaryDirectory() as temporary:

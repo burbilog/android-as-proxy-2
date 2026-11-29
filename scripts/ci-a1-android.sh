@@ -279,6 +279,17 @@ done
   exit 1
 }
 echo "A1 PASS: emulator PIN→SFTP→approve→Keystore→-R→SOCKS5→HTTP"
+# The administrator's read-only probe must work through the real SSH -R
+# and Android SOCKS listener, independently of the HTTP payload test.
+sudo aap2ctl probe "$ID" --timeout 5 --json | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+assert data["ok"] and data["status"] == "greeting_ok", data
+assert data["id"] == sys.argv[1] and data["remote_port"] == int(sys.argv[2]), data
+assert data["listener_up"] is True and data["end_to_end_verified"] is False, data
+' "$ID" "$PORT"
+echo 'A1 PASS: administrator probe through real Android reverse SOCKS'
+
 
 # Test signed APK update WITHOUT ever uninstalling AAP2.
 adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-release-test'"

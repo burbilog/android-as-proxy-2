@@ -1312,6 +1312,94 @@ def loopback_listeners():
     return ports
 
 
+def socks_greeting(port, timeout=5.0):
+    """One IPv4 loopback SOCKS5 greeting under a single monotonic deadline.
+
+    Does not issue CONNECT, look up DNS, authenticate or transfer payload.
+    A successful greeting is not proof of the peer's identity or of payload
+    forwarding. The caller owns selection of an approved allocated port.
+    """
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError('invalid probe port')
+    if not 0.1 <= timeout <= 30.0:
+        raise ValueError('probe timeout must be between 0.1 and 30 seconds')
+    started = time.monotonic()
+    deadline = started + timeout
+    stage = 'tcp'
+    response = bytearray()
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise socket.timeout('probe deadline expired')
+        return left
+
+    def result(status):
+        return {'status': status, 'stage': stage,
+                'elapsed_ms': int((time.monotonic() - started) * 1000)}
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(remaining())
+            sock.connect(('127.0.0.1', port))
+            remaining()
+            stage = 'greeting'
+            sock.settimeout(remaining())
+            sock.sendall(b'\x05\x01\x00')
+            while len(response) < 2:
+                sock.settimeout(remaining())
+                chunk = sock.recv(2 - len(response))
+                remaining()
+                if not chunk:
+                    return result('greeting_eof')
+                response.extend(chunk)
+            return result('greeting_ok' if response == b'\x05\x00'
+                          else 'greeting_invalid')
+    except socket.timeout:
+        return result(stage + '_timeout')
+    except ConnectionRefusedError:
+        return result('tcp_refused' if stage == 'tcp' else 'greeting_error')
+    except OSError:
+        return result(stage + '_error')
+
+
+def probe_enrollment(args):
+    """Active but non-mutating check of an explicitly selected device."""
+    require_root()
+    if not 0.1 <= args.timeout <= 30.0:
+        raise SetupError('probe timeout must be between 0.1 and 30 seconds')
+    with state_lock():
+        record = read_metadata(args.enrollment_id)
+        if record['state'] != 'approved' or record.get('proxy_removed', False):
+            raise SetupError('probe requires a currently approved device')
+        check_real_identity(record, GROUP_PROXY)
+        port = record['remote_port']
+        # Fail closed on ambiguous non-revoked port ownership. Revoked
+        # historical records intentionally do not reserve their old ports.
+        if any(other['id'] != record['id'] and other['state'] != 'revoked'
+               and other['remote_port'] == port for other in all_records()):
+            raise SetupError('ambiguous reserved SOCKS5 port')
+    # Never hold the state mutation lock across a network wait. This is
+    # a point-in-time observation, not an attestation of the device.
+    listeners = loopback_listeners()
+    observation = socks_greeting(port, args.timeout)
+    ok = observation['status'] == 'greeting_ok'
+    fields = dict(id=record['id'], remote_port=port, listen_address='127.0.0.1',
+                  listener_up=None if listeners is None else port in listeners,
+                  end_to_end_verified=False, **observation)
+    if json_mode(args):
+        emit_json('probe', ok, **fields)
+    else:
+        print('AAP2 probe {} at 127.0.0.1:{}'.format(record['id'], port))
+        print('Passive listener: {}'.format(
+            'UNKNOWN' if fields['listener_up'] is None else
+            'UP' if fields['listener_up'] else 'DOWN'))
+        print('SOCKS5: {} ({} ms)'.format(observation['status'],
+                                       observation['elapsed_ms']))
+        print('Greeting only; device identity, CONNECT and payload are not verified.')
+    return 0 if ok else 1
+
+
 def list_enrollments(args):
     """Read saved enrollment state and passive live reverse-listener state."""
     require_root()
@@ -1404,7 +1492,12 @@ def main():
     li.add_argument('--all', action='store_true',
                     help='include revoked registrations in text and JSON output')
     li.set_defaults(func=list_enrollments)
-    for command in (pc, doc, en, ap, rv, cl, li):
+    pr = sub.add_parser('probe', help='actively check one approved device SOCKS5 greeting')
+    pr.add_argument('enrollment_id', help='S2 enrollment ID (six digits or legacy hex)')
+    pr.add_argument('--timeout', type=float, default=5.0,
+                    help='total socket deadline in seconds (0.1-30, default 5)')
+    pr.set_defaults(func=probe_enrollment)
+    for command in (pc, doc, en, ap, rv, cl, li, pr):
         command.add_argument('-j', '--json', action='store_true',
                              default=argparse.SUPPRESS,
                              help='machine-readable JSON on stdout')
