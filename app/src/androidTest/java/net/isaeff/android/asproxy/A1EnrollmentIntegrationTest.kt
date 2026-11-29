@@ -376,6 +376,12 @@ class A1EnrollmentIntegrationTest {
         }
         Log.i("AAP2-A1", "A1_WRONG_PERMITLISTEN_DENIED_CORRECT_PORT_ACCEPTED")
 
+        // Experimental branch only: reuse the real approved P-256 key
+        // before starting the production JSch foreground transport.
+        withContext(Dispatchers.IO) {
+            SshjKeystoreQualification.verify(context, profile)
+        }
+
         val intent = Intent(context, SocksForegroundService::class.java).apply {
             action = "net.isaeff.android.asproxy.action.START_SERVICE"
         }

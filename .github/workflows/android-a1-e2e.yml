@@ -2,7 +2,7 @@ name: A1 disposable Android emulator / real S2 OpenSSH E2E
 
 on:
   pull_request:
-    branches: [develop, master]
+    branches: [develop, master, test/rc3-repeated-reconnect]
     paths:
       - 'app/**'
       - 'server/**'
