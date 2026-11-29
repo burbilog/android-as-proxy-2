@@ -198,6 +198,65 @@ a username as a response to a single failed probe. Targeted reconnect
 requires separate validation of the live SSH connection and PID-safe
 signalling. See [the RC3 plan](../docs/RC3_TRANSPORT_RELIABILITY_PLAN.md#12-server-side-diagnostics-and-recovery-d8).
 
+## Request a targeted SSH reconnect
+
+Use this only when the administrator has identified the affected approved
+device and accepts interruption of its active SOCKS connections. First
+inspect without sending a signal:
+
+```sh
+sudo aap2ctl restart ID
+```
+
+Then explicitly request termination of that device's current SSH session:
+
+```sh
+sudo aap2ctl restart ID --confirm
+sudo aap2ctl probe ID
+```
+
+The command does not start an SSH connection itself. AAP2 must have
+auto-connect enabled and be able to establish another session. Existing
+connections through the device will be interrupted. Enrollment, keys,
+accounts, allocated ports, SSH configuration and other devices are not
+modified. The command never restarts global sshd.
+
+Safety boundary: validate root-owned approved enrollment metadata, the
+exact managed NSS account and UID, unique reserved port, kernel IPv4
+loopback listener inode, and the non-root OpenSSH process owning that
+socket. Verify the actual executable inode against a root-owned,
+non-group/world-writable system binary. Revalidate ownership and process
+start time after opening a Linux pidfd, immediately before sending one
+SIGTERM through the pidfd. There is no numeric-PID kill, username-wide
+kill, SIGKILL escalation or fallback. A missing listener, ambiguous
+owner/UID, unsupported process layout, unavailable procfs/pidfd or
+changed identity causes refusal. Inspection and confirmation are separate
+invocations: confirmation always performs a fresh validation, not a
+signal to the previously printed PID.
+
+This deliberately narrow procedure targets a *present reverse listener*.
+If the listener is absent, it cannot identify a particular session
+reliably and will refuse even with `--confirm`. It is not a remedy for
+a permanently stuck Android process or a lost network. For other layouts
+use separately reviewed manual diagnosis; never substitute pkill.
+
+Supported executable layouts are Debian 13's
+`/usr/lib/openssh/sshd-session` and the older `/usr/sbin/sshd`.
+Linux kernel and Python must expose pidfd APIs. Debian 12's standard
+layout is expected to fit the latter case, but must be separately
+validated; custom OpenSSH paths, PID/network namespaces that hide
+ownership, and sessions still using a replaced executable after a
+package upgrade can be refused. Use the actual host's root context.
+
+`--json` is supported. `status=inspection_only` sends no signal;
+`status=signal_sent` means the single signal was delivered to the pinned
+process. `old_process_exited` is a separate observation (up to five
+seconds after signalling, null for inspection). A successful command
+does **not** prove recovery: `recovery_verified` is always false.
+Check that a new reverse listener appears and that the greeting and
+controlled end-to-end payload work. Do not repeat the restart blindly;
+a later invocation may terminate an already recovered connection.
+
 ## Update server files
 
 From the same reviewed checkout:
