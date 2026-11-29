@@ -1,0 +1,29 @@
+name: Experimental SSHJ qualification
+
+on:
+  pull_request:
+    paths:
+      - 'experiments/sshj/**'
+      - '.github/workflows/sshj-qualification.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  real-openssh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile isolated JVM fixture
+        run: |
+          mvn -B -ntp -f experiments/sshj/pom.xml compile dependency:build-classpath -Dmdep.outputFile=classpath.txt
+      - name: Compare reverse forwarding against isolated OpenSSH
+        env:
+          AAP2_DISPOSABLE_SSHJ_TEST: 'YES'
+        run: bash experiments/sshj/run-ci.sh
