@@ -552,6 +552,8 @@ Initial checked-in harness: `scripts/rc3-chaos.py` (see [RC3 lab procedure](RC3_
 
 R14 is an independent acceptance gate. Source inspection of pinned JSch 2.28.8 shows `ChannelForwardedTCPIP.run()` sends EOF and then disconnects on local EOF, while `Channel.eof_remote()` calls `IO.out_close()` (normal socket stream close can close both TCP directions). These are concrete risks to full half-close even with correct SOCKS relay semantics. The real SSH CI fixture runs both directions and checks client-side data and target-side evidence. The observation may emit a warning rather than failing unrelated CI; the recorded R14 result must be reviewed separately and a failure is not acceptance. No library replacement, reflection or dependency fork is introduced by this test PR. If confirmed, resolve the incompatibility or agree a revised requirement explicitly before candidate readiness.
 
+Recorded result: PR #53 Android E2E passed 320 mixed operations and recovered both 64-slot capacities, but failed R14 in both directions. See the [lab evidence and proposed dependency follow-up](RC3_LAB_TESTING.md#confirmed-emulator-result-and-unresolved-r14-gate). R14 is open; do not infer candidate readiness from green CI. Additional repeated reconnect tests do not waive this gate.
+
 ### 14.2. Failure evidence and recovery
 
 On persistent degradation, observe the reverse listener and SSH/TCP state; perform a bounded greeting probe; record greeting and relay capacities after the expected cleanup interval; collect Android resource snapshots, logs and retiring-generation information. Document the state before invoking recovery if operationally possible.
