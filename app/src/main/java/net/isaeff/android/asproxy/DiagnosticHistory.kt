@@ -5,6 +5,7 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -18,9 +19,10 @@ internal class DiagnosticHistory(
     private val fileBudget: Int = 512 * 1024,
     queueCapacity: Int = 256,
     private val failureBackoffMs: Long = 5_000L
-) {
+) : AutoCloseable {
     init { require(fileBudget >= MAX_RECORD_BYTES && queueCapacity > 0 && failureBackoffMs > 0) }
 
+    private val stopped = AtomicBoolean()
     private val queue = ArrayBlockingQueue<ByteArray>(queueCapacity)
     private val dropped = AtomicLong()
     private val failures = AtomicLong()
@@ -32,14 +34,28 @@ internal class DiagnosticHistory(
 
     fun start() { thread.start() }
 
+    override fun close() {
+        stopped.set(true)
+        thread.interrupt()
+    }
+
+    fun awaitStopped(timeoutMs: Long): Boolean {
+        thread.join(timeoutMs)
+        return !thread.isAlive
+    }
+
     /** Drop newest on saturation; never wait for disk or a free queue slot. */
     fun offer(record: String) {
+        if (stopped.get() || record.length >= MAX_RECORD_BYTES || record.any { it == '\n' || it == '\r' }) {
+            dropped.incrementAndGet()
+            return
+        }
         val bytes = (record + "\n").toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_RECORD_BYTES || !queue.offer(bytes)) dropped.incrementAndGet()
     }
 
     private fun writeLoop() {
-        while (true) {
+        while (!stopped.get()) {
             try {
                 val first = queue.take()
                 val batch = ArrayList<ByteArray>(32)
@@ -61,7 +77,7 @@ internal class DiagnosticHistory(
                     Thread.sleep(failureBackoffMs)
                 }
             } catch (_: InterruptedException) {
-                // Interruption is not an instruction to replace the writer.
+                // Close may interrupt queue wait or failure backoff.
             }
         }
     }
