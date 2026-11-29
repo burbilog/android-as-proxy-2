@@ -460,6 +460,8 @@ Document and validate a procedure on disposable Debian/OpenSSH test infrastructu
 
 The procedure must cover the Debian 13 process layout and document compatibility limits for Debian 12. For a future automated `aap2ctl restart ID`, require a PID-reuse-safe mechanism (e.g. validated pidfd where supported), dedicated-account validation, refusal on ambiguity, and isolation tests showing no impact on ordinary SSH users or other AAP2 devices. This command is not a mandatory RC3 deliverable. Prefer the simpler documented recovery path if it is sufficient.
 
+The implementation takes the narrow listener-owner route: `aap2ctl restart ID` is inspection only; `--confirm` validates the current approved account, unique UID and port, exact kernel listener inode and real OpenSSH session executable, then sends one SIGTERM through a revalidated pidfd. No listener or ambiguous ownership means refusal. This does not solve a session with no reverse listener; no username-wide fallback is provided. The disposable server fixture exercises two approved devices and an ordinary SSH login; the Android E2E fixture exercises recovery after a targeted server disconnect. Debian 12 compatibility is not claimed without a separate run. See `server/INSTALL.md` for operation and limitations.
+
 Successful signal delivery is not successful recovery. Confirm the old connection ended, a new reverse listener appeared and the expected greeting/CONNECT/data probes pass. On the laboratory device, confirm a new generation and full available capacity after existing traffic is released. Do not claim that this procedure can recover a permanently stuck process or OS-level failure.
 
 ### 12.3. Remote diagnostic limits

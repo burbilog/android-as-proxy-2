@@ -55,6 +55,17 @@ AllowTcpForwarding no
 AuthorizedKeysFile none
 Subsystem sftp internal-sftp
 EOF
+# Ordinary SSH user used only to verify isolation of targeted reconnect.
+if [ "${AAP2_S2_INTEGRATION:-}" = YES ]; then
+  useradd -m -s /bin/sh aap2-ci-ordinary
+  ssh-keygen -q -t ecdsa -b 256 -N '' -f "$TMP/ordinary"
+  install -o root -g root -m 0644 "$TMP/ordinary.pub" /etc/ssh/aap2-ci-ordinary.pub
+  cat >> /etc/ssh/sshd_config <<'EOF'
+Match User aap2-ci-ordinary
+    PubkeyAuthentication yes
+    AuthorizedKeysFile /etc/ssh/aap2-ci-ordinary.pub
+EOF
+fi
 cat "$HERE/sshd-aap2-match.conf" >> /etc/ssh/sshd_config
 sshd -t
 SSHD=$(command -v sshd)
@@ -298,6 +309,89 @@ PY
       exit 1
     }
   fi
+
+  # A targeted restart must not interrupt another approved AAP2 device
+  # or an ordinary SSH login. All three clients are real OpenSSH sessions.
+  aap2ctl enroll CI-SECOND --server 127.0.0.1:22224 \
+    --client-addr 127.0.0.1 --client-host localhost \
+    --server-addr 127.0.0.1 --server-port 22224 > "$TMP/second-invite"
+  ID2=$(sed -n 's/^Enrollment ID: //p' "$TMP/second-invite")
+  [ "${#ID2}" -eq 6 ] && [ "$ID2" != "$ID" ]
+  P2="aap2p$ID2"
+  E2="aap2e$ID2"
+  # Test fixture only: place an independently generated public key into
+  # the existing upload file; exercise real approval and SSH restrictions.
+  ssh-keygen -q -t ecdsa -b 256 -N '' -f "$TMP/second"
+  cp "$TMP/second.pub" "/var/lib/aap2/enroll/$E2/inbox/public_key"
+  printf 'y\n' | aap2ctl approve "$ID2" > "$TMP/second-approve"
+  PORT2=$(python3 - "$ID2" <<'PY'
+import json
+from pathlib import Path
+import sys
+print(json.loads((Path('/var/lib/aap2/state') / sys.argv[1] / 'metadata.json').read_text())['remote_port'])
+PY
+)
+  [ "$PORT2" != "$PORT" ]
+  ssh -F /dev/null -p 22224 -T -M -S "$TMP/second-control" -fN \
+    -i "$TMP/second" -o UserKnownHostsFile="$TMP/known_hosts" \
+    -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
+    -R "127.0.0.1:$PORT2:127.0.0.1:18887" "$P2@127.0.0.1"
+  ssh -F /dev/null -p 22224 -T -M -S "$TMP/ordinary-control" -fN \
+    -i "$TMP/ordinary" -o UserKnownHostsFile="$TMP/known_hosts" \
+    -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes \
+    -o BatchMode=yes -o IdentitiesOnly=yes aap2-ci-ordinary@127.0.0.1
+  [ "$(curl -fsS --max-time 6 "http://127.0.0.1:$PORT2/")" = 'S2 forwarding works' ]
+  ssh -F /dev/null -p 22224 -S "$TMP/ordinary-control" -O check aap2-ci-ordinary@127.0.0.1
+
+  cp -p "/var/lib/aap2/state/$ID/metadata.json" "$TMP/before-restart"
+  cp -p "/etc/ssh/aap2-authorized-keys/$P" "$TMP/before-restart-key"
+  aap2ctl restart "$ID" --json > "$TMP/restart-inspect"
+  python3 - "$TMP/restart-inspect" "$ID" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    result = json.load(source)
+assert result['ok'] and result['id'] == sys.argv[2]
+assert result['status'] == 'inspection_only' and not result['recovery_verified']
+PY
+  [ "$(curl -fsS --max-time 6 "http://127.0.0.1:$PORT/")" = 'S2 forwarding works' ]
+  aap2ctl restart "$ID" --confirm --json > "$TMP/restart-result"
+  python3 - "$TMP/restart-inspect" "$TMP/restart-result" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    before = json.load(source)
+with open(sys.argv[2]) as source:
+    after = json.load(source)
+assert after['ok'] and after['status'] == 'signal_sent'
+assert after['old_process_exited'] and not after['recovery_verified']
+assert before['pid'] == after['pid']
+PY
+  if curl -fsS --max-time 3 "http://127.0.0.1:$PORT/" >/dev/null 2>&1; then
+    echo 'S2 ERROR: targeted old reverse forward survived restart' >&2
+    exit 1
+  fi
+  # With no listener, fail closed, including with --confirm.
+  if aap2ctl restart "$ID" --confirm > "$TMP/no-listener" 2>&1; then
+    echo 'S2 ERROR: restart accepted missing listener' >&2
+    exit 1
+  fi
+  cmp "$TMP/before-restart" "/var/lib/aap2/state/$ID/metadata.json"
+  cmp "$TMP/before-restart-key" "/etc/ssh/aap2-authorized-keys/$P"
+  [ "$(curl -fsS --max-time 6 "http://127.0.0.1:$PORT2/")" = 'S2 forwarding works' ]
+  ssh -F /dev/null -p 22224 -S "$TMP/second-control" -O check "$P2@127.0.0.1"
+  ssh -F /dev/null -p 22224 -S "$TMP/ordinary-control" -O check aap2-ci-ordinary@127.0.0.1
+  [ "$(ssh -F /dev/null -p 22224 -S "$TMP/ordinary-control" aap2-ci-ordinary@127.0.0.1 'printf ordinary-ok')" = ordinary-ok ]
+
+  # Original credentials must reconnect without any reenrollment.
+  ssh -F /dev/null -p 22224 -T -M -S "$TMP/reconnected-control" -fN \
+    -i "$TMP/device" -o UserKnownHostsFile="$TMP/known_hosts" \
+    -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
+    -R "127.0.0.1:$PORT:127.0.0.1:18887" "$P@127.0.0.1"
+  [ "$(curl -fsS --max-time 6 "http://127.0.0.1:$PORT/")" = 'S2 forwarding works' ]
+  echo 'S2 PASS: pidfd restart isolated one approved SSH session; other device and ordinary SSH survived'
+  ssh -F /dev/null -p 22224 -S "$TMP/ordinary-control" -O exit aap2-ci-ordinary@127.0.0.1
+  printf 'REVOKE\n' | aap2ctl revoke "$ID2" > "$TMP/second-revoke"
 
   # Explicit confirmation and active-session termination.
   printf 'REVOKE\n' | aap2ctl revoke "$ID"

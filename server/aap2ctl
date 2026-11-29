@@ -14,6 +14,8 @@ import datetime
 import fcntl
 import json
 import secrets
+import select
+import signal
 import socket
 import tempfile
 import time
@@ -1400,6 +1402,182 @@ def probe_enrollment(args):
     return 0 if ok else 1
 
 
+# Debian 13 splits the session executable out of sshd. Debian 12 and
+# Ubuntu's older OpenSSH use sshd itself. Compare executable inodes,
+# not process titles/argv, which are not an identity boundary.
+SSHD_SESSION_BINARIES = (Path('/usr/lib/openssh/sshd-session'), Path('/usr/sbin/sshd'))
+
+
+def trusted_session_executables():
+    result = set()
+    for path in SSHD_SESSION_BINARIES:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            raise SetupError('unsafe OpenSSH executable: {}'.format(path))
+        result.add((st.st_dev, st.st_ino))
+    if not result:
+        raise SetupError('supported OpenSSH session executable not found')
+    return result
+
+
+def listener_inode(port, uid):
+    """Require exactly one kernel TCP listener, on the allocated IPv4 port."""
+    rows = []
+    with open('/proc/net/tcp', encoding='ascii') as table:
+        next(table, None)
+        for line in table:
+            cols = line.split()
+            if len(cols) < 10:
+                raise SetupError('unexpected kernel TCP table format')
+            if cols[1] == '0100007F:{:04X}'.format(port) and cols[3] == '0A':
+                rows.append((int(cols[7]), int(cols[9])))
+    if len(rows) != 1 or rows[0][0] != uid or rows[0][1] <= 0:
+        raise SetupError('no unique allocated loopback listener owned by approved UID')
+    return rows[0][1]
+
+
+def process_uids(path):
+    with (path / 'status').open(encoding='ascii', errors='replace') as source:
+        for line in source:
+            if line.startswith('Uid:'):
+                values = tuple(int(v) for v in line.split()[1:])
+                if len(values) == 4:
+                    return values
+                break
+    raise SetupError('cannot determine process UIDs')
+
+
+def process_start(path):
+    # comm may contain spaces/parentheses. Field 22 is starttime.
+    data = (path / 'stat').read_text(encoding='ascii', errors='replace')
+    fields = data[data.rfind(')') + 2:].split()
+    return int(fields[19])
+
+
+def process_has_socket(path, inode):
+    target = 'socket:[{}]'.format(inode)
+    for fd in (path / 'fd').iterdir():
+        try:
+            if os.readlink(fd) == target:
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def session_owner(path, uid, inode, trusted):
+    if process_uids(path) != (uid,) * 4:
+        return None
+    st = (path / 'exe').stat()
+    if (st.st_dev, st.st_ino) not in trusted:
+        return None
+    if not process_has_socket(path, inode):
+        return None
+    return process_start(path)
+
+
+def find_session_owner(uid, inode, trusted):
+    candidates = []
+    for path in Path('/proc').iterdir():
+        if not path.name.isascii() or not path.name.isdecimal():
+            continue
+        try:
+            start = session_owner(path, uid, inode, trusted)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if start is not None:
+            candidates.append((int(path.name), start))
+    if len(candidates) != 1:
+        raise SetupError('no unique supported OpenSSH session owns the listener')
+    return candidates[0]
+
+
+def pidfd_exited(fd, timeout_ms=0):
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    return bool(poll.poll(timeout_ms))
+
+
+def restart_identity(record):
+    user = check_real_identity(record, GROUP_PROXY)
+    uid = user.pw_uid
+    try:
+        reverse = pwd.getpwuid(uid)
+    except KeyError:
+        raise SetupError('managed UID missing from NSS')
+    names = {entry.pw_name for entry in pwd.getpwall() if entry.pw_uid == uid}
+    if uid < MIN_UID or reverse.pw_name != user.pw_name or names != {user.pw_name}:
+        raise SetupError('unsafe or ambiguous managed UID')
+    if record['users'][GROUP_ENROLL]['uid'] == uid:
+        raise SetupError('temporary and permanent UID overlap')
+    return uid
+
+
+def restart_enrollment(args):
+    """Signal only a validated, pinned non-root listener owner.
+
+    Default is inspection; --confirm sends one SIGTERM via pidfd. No
+    fallback to numeric kill, process titles, account-wide kill or revoke.
+    """
+    require_root()
+    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+        raise SetupError('Linux pidfd support required; no unsafe fallback')
+    fd = None
+    try:
+        with state_lock():
+            record = read_metadata(args.enrollment_id)
+            if record['state'] != 'approved' or record.get('proxy_removed', False):
+                raise SetupError('restart requires a currently approved device')
+            uid = restart_identity(record)
+            port = record['remote_port']
+            for other in all_records():
+                if other['id'] == record['id'] or other['state'] == 'revoked':
+                    continue
+                if other['remote_port'] == port or any(
+                        account['uid'] == uid for account in other['users'].values()):
+                    raise SetupError('ambiguous reserved port or managed UID')
+            trusted = trusted_session_executables()
+            inode = listener_inode(port, uid)
+            pid, start = find_session_owner(uid, inode, trusted)
+            fd = os.pidfd_open(pid, 0)
+            path = Path('/proc') / str(pid)
+            # The original PID could have exited before pidfd_open. Verify
+            # starttime AND actual ownership after opening the pidfd. A
+            # subsequent exit cannot retarget this descriptor to a new PID.
+            if pidfd_exited(fd) or session_owner(path, uid, inode, trusted) != start:
+                raise SetupError('SSH session changed during inspection')
+            if (restart_identity(record) != uid or listener_inode(port, uid) != inode or
+                    find_session_owner(uid, inode, trusted) != (pid, start) or
+                    pidfd_exited(fd) or
+                    session_owner(path, uid, inode, trusted) != start):
+                raise SetupError('SSH listener/session changed during validation')
+            if args.confirm:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+        # Do not hold the enrollment mutation lock while waiting for exit.
+        exited = pidfd_exited(fd, 5000) if args.confirm else None
+        status = 'signal_sent' if args.confirm else 'inspection_only'
+        fields = dict(id=record['id'], remote_port=port, pid=pid,
+                      status=status, old_process_exited=exited,
+                      recovery_verified=False)
+        if json_mode(args):
+            emit_json('restart', True, **fields)
+        else:
+            print('AAP2 {}: device {} port {} SSH session PID {}'.format(
+                status, record['id'], port, pid))
+            if args.confirm:
+                print('Old session exited: {}'.format('yes' if exited else 'not confirmed'))
+                print('Recovery not verified; check aap2ctl probe {} and payload.'.format(record['id']))
+            else:
+                print('No signal sent. Use --confirm to terminate this device session.')
+        return 0
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def list_enrollments(args):
     """Read saved enrollment state and passive live reverse-listener state."""
     require_root()
@@ -1497,7 +1675,11 @@ def main():
     pr.add_argument('--timeout', type=float, default=5.0,
                     help='total socket deadline in seconds (0.1-30, default 5)')
     pr.set_defaults(func=probe_enrollment)
-    for command in (pc, doc, en, ap, rv, cl, li, pr):
+    rs = sub.add_parser('restart', help='inspect or explicitly terminate one approved SSH listener owner')
+    rs.add_argument('enrollment_id', help='S2 enrollment ID (six digits or legacy hex)')
+    rs.add_argument('--confirm', action='store_true', help='send SIGTERM to the validated session')
+    rs.set_defaults(func=restart_enrollment)
+    for command in (pc, doc, en, ap, rv, cl, li, pr, rs):
         command.add_argument('-j', '--json', action='store_true',
                              default=argparse.SUPPRESS,
                              help='machine-readable JSON on stdout')

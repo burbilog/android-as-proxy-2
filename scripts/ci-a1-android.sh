@@ -328,6 +328,28 @@ done
   exit 1
 }
 echo 'A1 PASS: MY_PACKAGE_REPLACED automatically restored live SOCKS5 after install -r'
+# No Activity or instrumentation is started to recover this connection.
+# The real phone-side supervisor must retire the old generation on server
+# disconnect and rebuild it with the same approved identity.
+sudo aap2ctl restart "$ID" --confirm --json | python3 -c '
+import json, sys
+result = json.load(sys.stdin)
+assert result["status"] == "signal_sent" and result["old_process_exited"], result
+assert result["recovery_verified"] is False, result
+print("A1 CI: old SSH process exited after targeted pidfd restart")
+'
+SUCCESS=0
+for i in $(seq 1 40); do
+  BODY=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 targeted reconnect did not restore SOCKS5 payload' >&2; exit 1; }
+sudo aap2ctl probe "$ID" --timeout 5
+echo 'A1 PASS: targeted server SSH restart restored Android SOCKS5 greeting and payload without user action'
+
 
 run_test a1_3_inPlaceSignedApkUpgradePreservesKeystoreAndPin &
 TEST_PID=$!

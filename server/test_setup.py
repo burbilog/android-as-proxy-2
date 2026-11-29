@@ -187,6 +187,156 @@ class ProbeCommandTests(unittest.TestCase):
                 self.assertEqual(args.timeout, 2.0)
 
 
+class RestartCommandTests(unittest.TestCase):
+    def fixture(self, stack, confirm=False):
+        record = {'id': '000012', 'state': 'approved', 'remote_port': 11010,
+                  'users': {aap.GROUP_PROXY: {'uid': 1234},
+                            aap.GROUP_ENROLL: {'uid': 1236}}}
+        user = types.SimpleNamespace(pw_uid=1234, pw_name='aap2p000012')
+        def patch(name, **kwargs):
+            return stack.enter_context(mock.patch.object(aap, name, **kwargs))
+        patch('require_root')
+        patch('state_lock', return_value=contextlib.nullcontext())
+        patch('read_metadata', return_value=record)
+        patch('check_real_identity', return_value=user)
+        patch('all_records', return_value=[record])
+        stack.enter_context(mock.patch.object(aap.pwd, 'getpwuid', return_value=user))
+        stack.enter_context(mock.patch.object(aap.pwd, 'getpwall', return_value=[user]))
+        patch('trusted_session_executables', return_value={(1, 2)})
+        inode = patch('listener_inode', return_value=345)
+        owner = patch('find_session_owner', return_value=(456, 789))
+        identity = patch('session_owner', return_value=789)
+        exited = patch('pidfd_exited', return_value=False)
+        opened = stack.enter_context(mock.patch.object(aap.os, 'pidfd_open', return_value=55, create=True))
+        sent = stack.enter_context(mock.patch.object(aap.signal, 'pidfd_send_signal', create=True))
+        closed = stack.enter_context(mock.patch.object(aap.os, 'close'))
+        numeric = stack.enter_context(mock.patch.object(aap.os, 'kill',
+                                      side_effect=AssertionError('numeric kill forbidden')))
+        out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        args = types.SimpleNamespace(enrollment_id=record['id'], confirm=confirm, json=True)
+        return types.SimpleNamespace(args=args, record=record, inode=inode,
+                                     owner=owner, identity=identity, exited=exited,
+                                     opened=opened, sent=sent, closed=closed, numeric=numeric, out=out)
+
+    def test_default_inspection_never_sends_signal(self):
+        with contextlib.ExitStack() as stack:
+            f = self.fixture(stack)
+            self.assertEqual(aap.restart_enrollment(f.args), 0)
+            self.assertEqual(json.loads(f.out.getvalue())['status'], 'inspection_only')
+            f.sent.assert_not_called()
+            f.numeric.assert_not_called()
+            f.closed.assert_called_once_with(55)
+
+    def test_confirm_signals_only_pidfd_and_does_not_claim_recovery(self):
+        with contextlib.ExitStack() as stack:
+            f = self.fixture(stack, confirm=True)
+            f.exited.side_effect = [False, False, True]
+            self.assertEqual(aap.restart_enrollment(f.args), 0)
+            f.opened.assert_called_once_with(456, 0)
+            f.sent.assert_called_once_with(55, aap.signal.SIGTERM)
+            f.numeric.assert_not_called()
+            f.closed.assert_called_once_with(55)
+            data = json.loads(f.out.getvalue())
+            self.assertTrue(data['old_process_exited'])
+            self.assertFalse(data['recovery_verified'])
+
+    def test_pid_reuse_exit_or_listener_change_refuses_before_signal(self):
+        for change in ('start', 'exit', 'inode', 'owner', 'last_identity'):
+            with self.subTest(change=change), contextlib.ExitStack() as stack:
+                f = self.fixture(stack, confirm=True)
+                if change == 'start':
+                    f.identity.return_value = 790
+                elif change == 'exit':
+                    f.exited.return_value = True
+                elif change == 'inode':
+                    f.inode.side_effect = [345, 346]
+                elif change == 'owner':
+                    f.owner.side_effect = [(456, 789), (457, 790)]
+                else:
+                    f.identity.side_effect = [789, None]
+                with self.assertRaises(aap.SetupError):
+                    aap.restart_enrollment(f.args)
+                f.sent.assert_not_called()
+                f.numeric.assert_not_called()
+                f.closed.assert_called_once_with(55)
+
+    def test_ambiguous_metadata_and_unapproved_device_refused(self):
+        for reason in ('state', 'removed', 'duplicate_uid', 'duplicate_port'):
+            with self.subTest(reason=reason), contextlib.ExitStack() as stack:
+                f = self.fixture(stack, confirm=True)
+                if reason == 'state':
+                    f.record['state'] = 'active'
+                elif reason == 'removed':
+                    f.record['proxy_removed'] = True
+                else:
+                    other = {'id': '000013', 'state': 'approved',
+                             'remote_port': 11011 if reason == 'duplicate_uid' else 11010,
+                             'users': {aap.GROUP_PROXY: {'uid': 1234 if reason == 'duplicate_uid' else 1235}}}
+                    stack.enter_context(mock.patch.object(aap, 'all_records',
+                                                         return_value=[f.record, other]))
+                with self.assertRaises(aap.SetupError):
+                    aap.restart_enrollment(f.args)
+                f.opened.assert_not_called()
+                f.sent.assert_not_called()
+
+    def test_duplicate_nss_or_temporary_uid_refused(self):
+        for overlap in ('nss', 'temporary'):
+            with self.subTest(overlap=overlap), contextlib.ExitStack() as stack:
+                f = self.fixture(stack, confirm=True)
+                if overlap == 'nss':
+                    stack.enter_context(mock.patch.object(aap.pwd, 'getpwall',
+                        return_value=[types.SimpleNamespace(pw_uid=1234, pw_name='aap2p000012'),
+                                      types.SimpleNamespace(pw_uid=1234, pw_name='ordinary')]))
+                else:
+                    f.record['users'][aap.GROUP_ENROLL]['uid'] = 1234
+                with self.assertRaises(aap.SetupError):
+                    aap.restart_enrollment(f.args)
+                f.sent.assert_not_called()
+                f.opened.assert_not_called()
+
+    def test_pidfd_open_failure_has_no_numeric_fallback(self):
+        with contextlib.ExitStack() as stack:
+            f = self.fixture(stack, confirm=True)
+            f.opened.side_effect = OSError('not supported')
+            with self.assertRaises(OSError):
+                aap.restart_enrollment(f.args)
+            f.sent.assert_not_called()
+            f.numeric.assert_not_called()
+            f.closed.assert_not_called()
+
+    def test_kernel_listener_selection_is_exact_and_uid_checked(self):
+        header = 'header\n'
+        def row(addr, port, state, uid, inode):
+            return '0: {}:{:04X} 00000000:0000 {} 0:0 0:0 0 {} 0 {}\n'.format(
+                addr, port, state, uid, inode)
+        valid = row('0100007F', 11010, '0A', 1234, 345)
+        with mock.patch('builtins.open', return_value=io.StringIO(
+                header + valid + row('0100007F', 11011, '0A', 1235, 346))):
+            self.assertEqual(aap.listener_inode(11010, 1234), 345)
+        for table in (header, header + valid + valid,
+                      header + row('0100007F', 11010, '0A', 0, 345),
+                      header + row('00000000', 11010, '0A', 1234, 345),
+                      header + row('0100007F', 11010, '01', 1234, 345)):
+            with mock.patch('builtins.open', return_value=io.StringIO(table)), self.assertRaises(aap.SetupError):
+                aap.listener_inode(11010, 1234)
+
+    def test_session_owner_requires_all_uids_executable_and_socket(self):
+        path = Path('/proc/456')
+        with mock.patch.object(aap, 'process_uids', return_value=(1234,) * 4) as uids, \
+             mock.patch.object(Path, 'stat', return_value=types.SimpleNamespace(st_dev=1, st_ino=2)) as exe, \
+             mock.patch.object(aap, 'process_has_socket', return_value=True) as owns, \
+             mock.patch.object(aap, 'process_start', return_value=789):
+            self.assertEqual(aap.session_owner(path, 1234, 345, {(1, 2)}), 789)
+            owns.return_value = False
+            self.assertIsNone(aap.session_owner(path, 1234, 345, {(1, 2)}))
+            owns.return_value = True
+            exe.return_value.st_ino = 3
+            self.assertIsNone(aap.session_owner(path, 1234, 345, {(1, 2)}))
+            exe.return_value.st_ino = 2
+            uids.return_value = (1234, 0, 1234, 1234)
+            self.assertIsNone(aap.session_owner(path, 1234, 345, {(1, 2)}))
+
+
 class AtomicFileTests(unittest.TestCase):
     def test_atomic_file_persists_content_and_syncs_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
