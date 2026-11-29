@@ -10,6 +10,7 @@ import hashlib
 import ipaddress
 import json
 import random
+import select
 import socket
 import socketserver
 import struct
@@ -277,6 +278,48 @@ def workload(args):
     return 0 if ok else 1
 
 
+def hold_until_disconnect(args):
+    """Hold real admitted sockets; an external lab operator ends the SSH session.
+
+    Never invokes an admin command. A common deadline covers observation
+    of all old sockets. TCP EOF/reset is expected; silence is failure.
+    """
+    held = []
+    pending = set()
+    ok = False
+    try:
+        for index in range(args.concurrency):
+            sock = open_proxy(args)
+            held.append(sock)
+            greet(sock)
+            if index % 2:
+                connect_target(sock, args)
+                echo(sock, 0x90000000 + index, 4096)
+        pending = set(held)
+        event("held_ready", greetings=(len(held) + 1) // 2, relays=len(held) // 2)
+        deadline = time.monotonic() + args.timeout
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("old sockets did not close within shared deadline")
+            ready, _, _ = select.select(list(pending), [], [], remaining)
+            for sock in ready:
+                try:
+                    if sock.recv(1) != b"":
+                        raise ValueError("unexpected data on held socket")
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
+                pending.remove(sock)
+        ok = True
+    except (OSError, EOFError, ValueError) as exc:
+        event("hold_error", reason=str(exc), pending=len(pending))
+    finally:
+        for sock in held:
+            sock.close()
+    event("hold_summary", ok=ok, held=len(held), pending=len(pending))
+    return 0 if ok else 1
+
+
 def half_close(args):
     """Strict separate R14 observation; target-first needs target evidence."""
     results = []
@@ -313,7 +356,7 @@ def main():
     serve = sub.add_parser("serve", help="serve synthetic lab payloads")
     serve.add_argument("--bind", default="127.0.0.1")
     serve.add_argument("--target-port", type=int, default=18888)
-    for name in ("run", "half-close"):
+    for name in ("run", "half-close", "capacity", "hold"):
         command = sub.add_parser(name)
         command.add_argument("--port", type=int, required=True, help="local SSH reverse SOCKS port")
         command.add_argument("--target", required=True, help="controlled private IPv4 test target")
@@ -338,6 +381,10 @@ def main():
             and 0 <= args.settle <= 300 and 1 <= args.rounds <= 100000
             and 1 <= args.concurrency <= 64):
         parser.error("invalid workload bounds")
+    if args.action == "capacity":
+        return 0 if capacities(args, "explicit") else 1
+    if args.action == "hold":
+        return hold_until_disconnect(args)
     return workload(args) if args.action == "run" else half_close(args)
 
 
