@@ -7,6 +7,10 @@ import android.os.SystemClock
 import android.util.Log
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
+import net.isaeff.android.asproxy.DiagnosticEvents.Code
+import net.isaeff.android.asproxy.DiagnosticEvents.Field
+import net.isaeff.android.asproxy.DiagnosticEvents.Key
+import net.isaeff.android.asproxy.DiagnosticEvents.Severity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -51,22 +55,26 @@ internal class KeystoreSshTunnelManager(
     private var observedNetwork = false
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            synchronized(lifecycleLock) {
+            val affected = synchronized(lifecycleLock) {
                 if (destroyed || defaultNetwork == network) return
                 val changed = observedNetwork
                 observedNetwork = true
                 defaultNetwork = network
                 networkAvailable.trySend(Unit)
-                if (changed) generation?.requestStop(TransportGeneration.StopReason.NETWORK)
+                if (changed) generation?.also {
+                    it.requestStop(TransportGeneration.StopReason.NETWORK)
+                } else null
             }
+            if (affected != null) DiagnosticEvents.event(Code.NETWORK_CHANGED, affected.id)
         }
 
         override fun onLost(network: Network) {
-            synchronized(lifecycleLock) {
+            val affected = synchronized(lifecycleLock) {
                 if (destroyed || defaultNetwork != network) return
                 defaultNetwork = null
-                generation?.requestStop(TransportGeneration.StopReason.NETWORK)
+                generation?.also { it.requestStop(TransportGeneration.StopReason.NETWORK) }
             }
+            DiagnosticEvents.event(Code.NETWORK_LOST, affected?.id, Severity.WARN)
         }
     }
 
@@ -169,13 +177,18 @@ internal class KeystoreSshTunnelManager(
                     attempt.setServerAliveInterval(15_000)
                     attempt.setServerAliveCountMax(2)
                     ensureLive(gen)
+                    val sshStarted = SystemClock.elapsedRealtime()
+                    DiagnosticEvents.event(Code.SSH_CONNECT_START, gen.id)
                     connectSession(attempt)
                     ensureLive(gen)
+                    DiagnosticEvents.event(Code.SSH_CONNECTED, gen.id, Severity.INFO,
+                        Field.number(Key.DURATION_MS, SystemClock.elapsedRealtime() - sshStarted))
 
                     // Each listener is new and the old generation has been
                     // fully retired before this attempt could begin.
                     checkLive(gen, TransportGeneration.Phase.FORWARDING, 15_000L)
                     val forwarded = gen.startProxy()
+                    DiagnosticEvents.event(Code.SOCKS_LISTENER_STARTED, gen.id)
                     ensureLive(gen)
                     attempt.setPortForwardingR("127.0.0.1", profile.remotePort,
                         "127.0.0.1", gen.proxy.boundPort, forwarded)
@@ -189,7 +202,8 @@ internal class KeystoreSshTunnelManager(
                     if (!ready) throw JSchException("SSH generation retired")
                     retrySequence.reset()
                     Log.i("AAP2-P0", "BOOT_FORWARD_READY 127.0.0.1:" + profile.remotePort)
-                    AAPLog.append("Keystore SSH reverse forward ready, generation " + gen.id)
+                    DiagnosticEvents.event(Code.SSH_FORWARD_READY, gen.id)
+                    gen.recordSnapshot()
                     retryMs = 5_000L
                     while (!destroyed && shouldRun()) {
                         delay(1000L)
@@ -216,6 +230,19 @@ internal class KeystoreSshTunnelManager(
                     else SshFailurePolicy.classify(
                         e.javaClass.simpleName, e.message, e is JSchException, rejected)
                     val action = retrySequence.next(classified)
+                    val phase = gen.currentPhase
+                    val code = when (phase) {
+                        TransportGeneration.Phase.READY -> Code.SSH_DISCONNECTED
+                        TransportGeneration.Phase.FORWARDING -> Code.SSH_FORWARD_FAILED
+                        else -> if (gen.stopReason == TransportGeneration.StopReason.SSH_LOST ||
+                            gen.stopReason == TransportGeneration.StopReason.NETWORK && phase == TransportGeneration.Phase.STOPPING)
+                            Code.SSH_DISCONNECTED else Code.SSH_CONNECT_FAILED
+                    }
+                    DiagnosticEvents.event(code, gen.id, Severity.WARN,
+                        Field.symbol(Key.PHASE, phase),
+                        Field.symbol(Key.FAILURE, DiagnosticEvents.classifyFailure(e)),
+                        Field.symbol(Key.RETRY_ACTION, action),
+                        Field.number(Key.DURATION_MS, gen.snapshot().ageMs))
                     when (action) {
                         SshFailurePolicy.Action.RETRY_HOST_IDENTITY_HOURLY,
                         SshFailurePolicy.Action.RETRY_LOCAL_HOURLY,
@@ -256,9 +283,13 @@ internal class KeystoreSshTunnelManager(
                 currentCoroutineContext().ensureActive()
                 if (hourlyRetry) {
                     // Network notifications never shorten a security retry.
+                    DiagnosticEvents.event(Code.SSH_RETRY_SCHEDULED, gen.id, Severity.WARN,
+                        Field.number(Key.RETRY_MS, SshFailurePolicy.HOURLY_RETRY_MS))
                     delay(SshFailurePolicy.HOURLY_RETRY_MS)
                     continue
                 }
+                DiagnosticEvents.event(Code.SSH_RETRY_SCHEDULED, gen.id, Severity.INFO,
+                    Field.number(Key.RETRY_MS, retryMs))
                 val wokeOnNetwork = withTimeoutOrNull(retryMs) { networkAvailable.receive() } != null
                 if (wokeOnNetwork) {
                     retryMs = 5_000L
