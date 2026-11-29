@@ -387,8 +387,7 @@ class A1EnrollmentIntegrationTest {
         val attempts = AtomicInteger()
         val healthy = CountDownLatch(1)
         val problems = LinkedBlockingQueue<ConnectionIssueStore.Reason>()
-        val socks = Socks5ProxyServer(0).also { it.start() }
-        val recovering = KeystoreSshTunnelManager(context, profile, socks.boundPort,
+        val recovering = KeystoreSshTunnelManager(context, profile, localPort = 0,
             connectSession = { session ->
                 if (attempts.incrementAndGet() == 1) {
                     try {
@@ -411,7 +410,7 @@ class A1EnrollmentIntegrationTest {
             assertEquals(2, attempts.get())
             assertTrue("One ambiguous auth failure must not report server rejection", problems.isEmpty())
         } finally {
-            try { stopAndJoin(recovering) } finally { socks.close() }
+            stopAndJoin(recovering)
         }
         Log.i("AAP2-A1", "RC2_USERAUTH_TRANSPORT_FAILURE_FAST_RECOVERY")
 
