@@ -61,6 +61,7 @@ class Socks5ProxyServer internal constructor(
     private var starting = false
     private var shutdownComplete = false
     private val rejectedCounter = AtomicLong()
+    private var acceptedCounter = 0L
     val rejectedConnections: Long get() = rejectedCounter.get()
 
     /** Actual payload bytes sent towards the destination and back to the SOCKS client. */
@@ -91,6 +92,42 @@ class Socks5ProxyServer internal constructor(
     private val terminations = mutableMapOf<CloseReason, Long>()
     internal fun terminationCount(reason: CloseReason): Long = synchronized(registryLock) {
         terminations[reason] ?: 0L
+    }
+
+    internal data class Snapshot(
+        val limit: Int, val occupied: Int, val free: Int,
+        val handshake: Int, val dns: Int, val connect: Int, val reply: Int,
+        val relay: Int, val halfClosed: Int, val closing: Int,
+        val clients: Int, val peers: Int, val tasks: Int,
+        val accepted: Long, val completed: Long, val rejected: Long,
+        val oldestMs: Long, val writeAgeMs: Long, val listenerRunning: Boolean,
+        val rx: Long, val tx: Long, val terminations: Map<CloseReason, Long>
+    ) {
+        fun invariantHolds() = occupied in 0..limit && free == limit - occupied &&
+            clients in 0..occupied && peers in 0..occupied && tasks in 0..(2 * occupied) &&
+            accepted == completed + occupied &&
+            handshake + dns + connect + reply + relay + halfClosed + closing == occupied
+    }
+
+    internal fun snapshot(): Snapshot = synchronized(registryLock) {
+        val now = nowNs()
+        fun age(start: Long) = TimeUnit.NANOSECONDS.toMillis((now - start).coerceAtLeast(0L))
+        fun count(phase: Phase) = connections.count { !it.closing && it.phase == phase }
+        val half = connections.count {
+            !it.closing && it.phase == Phase.RELAYING && (it.up.eofNs != null || it.down.eofNs != null)
+        }
+        Snapshot(maxConnections, connections.size, maxConnections - connections.size,
+            count(Phase.HANDSHAKE), count(Phase.RESOLVING), count(Phase.CONNECTING),
+            count(Phase.REPLY), count(Phase.RELAYING) - half, half, connections.count { it.closing },
+            connections.count { !it.socketsClosed },
+            connections.count { !it.socketsClosed && it.peer != null },
+            connections.sumOf { it.tasks }, acceptedCounter, terminations.values.sum(),
+            rejectedCounter.get(), connections.maxOfOrNull { age(it.acceptedNs) } ?: 0L,
+            connections.maxOfOrNull { c ->
+                maxOf(c.up.writeStartedNs?.let(::age) ?: 0L, c.down.writeStartedNs?.let(::age) ?: 0L)
+            } ?: 0L,
+            running && acceptThread?.isAlive == true, bytesFromInternet, bytesToInternet,
+            terminations.toMap())
     }
 
     private class Connection(val client: Socket, val acceptedNs: Long) {
@@ -177,6 +214,7 @@ class Socks5ProxyServer internal constructor(
                         if (!sealed) {
                             if (connections.size < maxConnections) {
                                 connection = Connection(client, nowNs()).also { connections.add(it) }
+                                acceptedCounter++
                             } else {
                                 rejected = rejectedCounter.incrementAndGet()
                             }

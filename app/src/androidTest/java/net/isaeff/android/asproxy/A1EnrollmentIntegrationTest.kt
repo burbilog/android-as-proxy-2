@@ -65,6 +65,27 @@ class A1EnrollmentIntegrationTest {
     // Confirm the Android socket implementation uses tracked Socket.close()
     // when a JSch-style channel stream is closed, not just on the host JVM.
     @Test
+    fun rc3DiagnosticHistoryUsesDeviceProtectedNoBackupStorage() {
+        val base = context.createDeviceProtectedStorageContext()
+        assertTrue(base.isDeviceProtectedStorage)
+        val dir = File(base.noBackupFilesDir, "diagnostics-v1")
+        val timeout = android.os.SystemClock.elapsedRealtime() + 10_000L
+        while (android.os.SystemClock.elapsedRealtime() < timeout &&
+            !DiagnosticEvents.readTail().contains(" APP_START")) Thread.sleep(50)
+        val tail = DiagnosticEvents.readTail()
+        assertTrue("Application event not persisted", tail.contains(" APP_START"))
+        assertTrue("UTC timestamp missing", Regex("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z").containsMatchIn(tail))
+        assertTrue("No device-protected history", File(dir, DiagnosticHistory.CURRENT).isFile)
+        assertTrue(dir.listFiles()!!.sumOf { it.length() } <= 2L * 512 * 1024)
+        assertNotNullDiagnosticCounters()
+        Log.i("AAP2-A1", "RC3_DEVICE_PROTECTED_DIAGNOSTIC_HISTORY_OK")
+    }
+
+    private fun assertNotNullDiagnosticCounters() {
+        assertTrue("Diagnostic writer must be initialized", DiagnosticEvents.counters() != null)
+    }
+
+    @Test
     fun rc3ForwardedSocketStreamClosureAndThreadFencing() {
         val loopback = java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
         java.net.ServerSocket(0, 16, loopback).use { listener ->

@@ -21,11 +21,14 @@ internal class TransportGeneration(
     enum class StopReason { NETWORK, ACCEPT_FAILED, DEADLINE, SSH_LOST, STOP, ATTEMPT_ENDED }
 
     val id = sequence.incrementAndGet()
+    private val createdNs = nowNs()
+    private var connectedNs: Long? = null
     private val lock = Any()
     private var phase = Phase.STARTING
     private var deadlineNs: Long? = null
     private var stoppedNs: Long? = null
     private var reason: StopReason? = null
+    private var stoppedFrom: Phase? = null
     private var forwarded: ForwardedSocketFactory? = null
     private val stopSignal = CountDownLatch(1)
     private val closeStarted = CountDownLatch(1)
@@ -33,8 +36,11 @@ internal class TransportGeneration(
     private var abortThreads: List<Thread> = emptyList()
     val threads = SshGenerationThreads()
     val proxy = Socks5ProxyServer(localPort,
-        onConnectionLimit = { rejected -> AAPLog.append("SOCKS connection limit reached: rejected " + rejected) },
-        nowNs = nowNs, onAcceptFailure = { requestStop(StopReason.ACCEPT_FAILED) })
+        nowNs = nowNs, onAcceptFailure = {
+            requestStop(StopReason.ACCEPT_FAILED)
+            DiagnosticEvents.event(DiagnosticEvents.Code.SOCKS_LISTENER_FAILED, id,
+                DiagnosticEvents.Severity.WARN)
+        })
     val transport = OwnedSshSocket(BoundedDnsResolver.ssh, nowNs = nowNs,
         onTcpConnected = {
             if (!enterPhase(Phase.SSH_ESTABLISHMENT, 30_000L))
@@ -43,14 +49,137 @@ internal class TransportGeneration(
 
     val stopReason: StopReason? get() = synchronized(lock) { reason }
     val currentPhase: Phase get() = synchronized(lock) { phase }
+    val failurePhase: Phase get() = synchronized(lock) { stoppedFrom ?: phase }
 
     private val watchdog = Thread(::watch, "AAP2-generation-$id-watchdog").apply { isDaemon = true }
 
-    fun startWatchdog() { watchdog.start() }
+    fun startWatchdog() {
+        watchdog.start()
+        DiagnosticEvents.event(DiagnosticEvents.Code.GENERATION_START, id)
+        recordSnapshot()
+    }
+
+    data class Snapshot(
+        val id: Long, val phase: Phase, val reason: StopReason?, val stoppedFrom: Phase?,
+        val ageMs: Long, val sshUptimeMs: Long?,
+        val socks: Socks5ProxyServer.Snapshot,
+        val sshThreads: Int, val forwarded: Int, val creating: Int
+    )
+
+    fun snapshot(): Snapshot {
+        val now = nowNs()
+        return synchronized(lock) {
+            val forwarding = forwarded?.snapshot()
+            Snapshot(id, phase, reason, stoppedFrom, TimeUnit.NANOSECONDS.toMillis((now - createdNs).coerceAtLeast(0)),
+                connectedNs?.let { TimeUnit.NANOSECONDS.toMillis(((stoppedNs ?: now) - it).coerceAtLeast(0)) },
+                proxy.snapshot(), threads.liveCount(), forwarding?.sockets ?: 0, forwarding?.creating ?: 0)
+        }
+    }
+
+    private var lastPeriodicNs = createdNs
+    private val lastTimeoutCounts = mutableMapOf<Socks5ProxyServer.CloseReason, Long>()
+    private val lastTimeoutReportNs = mutableMapOf<Socks5ProxyServer.CloseReason, Long>()
+    private var saturated = false
+    private var invariantFailed = false
+    private var lastRejected = 0L
+
+    // Only the watchdog samples periodically. A snapshot from the supervisor
+    // at a significant transition does not modify the watchdog's counters.
+    private fun sample() {
+        val state = snapshot()
+        val stats = state.socks
+        val now = nowNs()
+        val full = stats.free == 0
+        var transition = false
+        if (full != saturated || (stats.rejected > lastRejected && !saturated)) {
+            val code = if (full || !saturated)
+                DiagnosticEvents.Code.SOCKS_LIMIT_REACHED else DiagnosticEvents.Code.SOCKS_LIMIT_RECOVERED
+            DiagnosticEvents.event(code, id, DiagnosticEvents.Severity.INFO,
+                DiagnosticEvents.Field.number(DiagnosticEvents.Key.REJECTED, stats.rejected))
+            // A brief saturation between samples is still recorded as a
+            // reached/recovered pair; never infer current saturation from a
+            // cumulative rejection counter.
+            if (!full && !saturated)
+                DiagnosticEvents.event(DiagnosticEvents.Code.SOCKS_LIMIT_RECOVERED, id)
+            transition = true
+        }
+        saturated = full
+        lastRejected = stats.rejected
+        for (reason in listOf(Socks5ProxyServer.CloseReason.HANDSHAKE_TIMEOUT,
+            Socks5ProxyServer.CloseReason.DNS_TIMEOUT, Socks5ProxyServer.CloseReason.CONNECT_TIMEOUT,
+            Socks5ProxyServer.CloseReason.HALF_CLOSE_TIMEOUT, Socks5ProxyServer.CloseReason.WRITE_STALL)) {
+            val count = stats.terminations[reason] ?: 0L
+            val lastReport = lastTimeoutReportNs[reason]
+            if (count > (lastTimeoutCounts[reason] ?: 0L) &&
+                (lastReport == null || now - lastReport >= TimeUnit.SECONDS.toNanos(60))) {
+                lastTimeoutCounts[reason] = count
+                lastTimeoutReportNs[reason] = now
+                DiagnosticEvents.event(DiagnosticEvents.Code.valueOf(reason.name), id,
+                    DiagnosticEvents.Severity.WARN, DiagnosticEvents.Field.number(DiagnosticEvents.Key.COUNT, count))
+                transition = true
+            }
+        }
+        val invalid = !stats.invariantHolds()
+        if (invalid && !invariantFailed) {
+            DiagnosticEvents.event(DiagnosticEvents.Code.RESOURCE_INVARIANT_FAILED, id,
+                DiagnosticEvents.Severity.ERROR)
+            transition = true
+        }
+        invariantFailed = invalid
+        val periodMs = if (full || state.phase != Phase.READY || invalid) 60_000L else 900_000L
+        if (transition || now - lastPeriodicNs >= TimeUnit.MILLISECONDS.toNanos(periodMs)) {
+            recordSnapshot(state)
+            lastPeriodicNs = now
+        }
+    }
+
+    fun recordSnapshot(state: Snapshot = snapshot()) {
+        val s = state.socks
+        val user = BoundedDnsResolver.user.snapshot()
+        val ssh = BoundedDnsResolver.ssh.snapshot()
+        val writer = DiagnosticEvents.counters()
+        val numbers = listOf<Pair<DiagnosticEvents.Key, Number>>(
+            DiagnosticEvents.Key.GENERATION_AGE_MS to state.ageMs,
+            DiagnosticEvents.Key.LIMIT to s.limit, DiagnosticEvents.Key.OCCUPIED to s.occupied,
+            DiagnosticEvents.Key.FREE to s.free, DiagnosticEvents.Key.HANDSHAKE to s.handshake,
+            DiagnosticEvents.Key.DNS to s.dns, DiagnosticEvents.Key.CONNECT to s.connect,
+            DiagnosticEvents.Key.REPLY to s.reply, DiagnosticEvents.Key.RELAY to s.relay,
+            DiagnosticEvents.Key.HALF_CLOSED to s.halfClosed, DiagnosticEvents.Key.CLOSING to s.closing,
+            DiagnosticEvents.Key.CLIENTS to s.clients, DiagnosticEvents.Key.PEERS to s.peers,
+            DiagnosticEvents.Key.TASKS to s.tasks, DiagnosticEvents.Key.ACCEPTED to s.accepted,
+            DiagnosticEvents.Key.COMPLETED to s.completed, DiagnosticEvents.Key.REJECTED to s.rejected,
+            DiagnosticEvents.Key.RX to s.rx, DiagnosticEvents.Key.TX to s.tx,
+            DiagnosticEvents.Key.OLDEST_MS to s.oldestMs, DiagnosticEvents.Key.WRITE_AGE_MS to s.writeAgeMs,
+            DiagnosticEvents.Key.SSH_THREADS to state.sshThreads, DiagnosticEvents.Key.FORWARDED to state.forwarded,
+            DiagnosticEvents.Key.FORWARD_CREATING to state.creating,
+            DiagnosticEvents.Key.USER_DNS to user.outstanding, DiagnosticEvents.Key.USER_DNS_DETACHED to user.detached,
+            DiagnosticEvents.Key.USER_DNS_AGE_MS to user.oldestAgeMs, DiagnosticEvents.Key.USER_DNS_FAILURES to user.failures,
+            DiagnosticEvents.Key.USER_DNS_TIMEOUTS to user.timeouts, DiagnosticEvents.Key.USER_DNS_REJECTED to user.rejected,
+            DiagnosticEvents.Key.SSH_DNS to ssh.outstanding, DiagnosticEvents.Key.SSH_DNS_DETACHED to ssh.detached,
+            DiagnosticEvents.Key.SSH_DNS_AGE_MS to ssh.oldestAgeMs, DiagnosticEvents.Key.SSH_DNS_FAILURES to ssh.failures,
+            DiagnosticEvents.Key.SSH_DNS_TIMEOUTS to ssh.timeouts, DiagnosticEvents.Key.SSH_DNS_REJECTED to ssh.rejected
+        ).map { DiagnosticEvents.Field.number(it.first, it.second) }.toMutableList()
+        state.sshUptimeMs?.let { numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.SSH_UPTIME_MS, it)) }
+        writer?.let {
+            numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.DROPPED, it.dropped))
+            numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.WRITER_FAILURES, it.failures))
+        }
+        for (reason in Socks5ProxyServer.CloseReason.values()) {
+            numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.valueOf("TERM_" + reason.name),
+                s.terminations[reason] ?: 0L))
+        }
+        numbers.add(DiagnosticEvents.Field.symbol(DiagnosticEvents.Key.PHASE, state.phase))
+        state.stoppedFrom?.let { numbers.add(DiagnosticEvents.Field.symbol(DiagnosticEvents.Key.STOPPED_FROM, it)) }
+        state.reason?.let { numbers.add(DiagnosticEvents.Field.symbol(DiagnosticEvents.Key.STOP_REASON, it)) }
+        numbers.add(DiagnosticEvents.Field.flag(DiagnosticEvents.Key.LISTENER, s.listenerRunning))
+        DiagnosticEvents.event(DiagnosticEvents.Code.TRANSPORT_SNAPSHOT, id,
+            DiagnosticEvents.Severity.INFO, *numbers.toTypedArray())
+    }
 
     fun enterPhase(next: Phase, budgetMs: Long? = null): Boolean = synchronized(lock) {
         if (!checkLiveDeadline()) return@synchronized false
         phase = next
+        if (next == Phase.FORWARDING) connectedNs = nowNs()
         deadlineNs = budgetMs?.let { nowNs() + TimeUnit.MILLISECONDS.toNanos(it) }
         true
     }
@@ -86,6 +215,7 @@ internal class TransportGeneration(
     private fun seal(why: StopReason): Boolean {
         if (reason != null) return false
         reason = why
+        stoppedFrom = phase
         stoppedNs = nowNs()
         phase = Phase.STOPPING
         deadlineNs = null
@@ -99,10 +229,15 @@ internal class TransportGeneration(
     }
 
     private fun watch() {
+        var nextSample = nowNs() + TimeUnit.SECONDS.toNanos(5)
         while (!stopSignal.await(scanMs, TimeUnit.MILLISECONDS)) {
             synchronized(lock) {
                 val deadline = deadlineNs
                 if (deadline != null && nowNs() - deadline >= 0L) seal(StopReason.DEADLINE)
+            }
+            if (nowNs() - nextSample >= 0L) {
+                sample()
+                nextSample = nowNs() + TimeUnit.SECONDS.toNanos(5)
             }
         }
         val factory = synchronized(lock) { forwarded }
@@ -116,6 +251,11 @@ internal class TransportGeneration(
         abortThreads = abort
         abort.forEach { it.isDaemon = true; it.start() }
         closeStarted.countDown()
+        val stopped = snapshot()
+        DiagnosticEvents.event(DiagnosticEvents.Code.GENERATION_STOP, id,
+            DiagnosticEvents.Severity.INFO,
+            DiagnosticEvents.Field.symbol(DiagnosticEvents.Key.STOP_REASON, requireNotNull(stopped.reason)))
+        recordSnapshot(stopped)
         var reported = false
         while (!retired.await(scanMs, TimeUnit.MILLISECONDS)) {
             val stuck = synchronized(lock) {
@@ -127,7 +267,14 @@ internal class TransportGeneration(
             }
             if (stuck && !reported) {
                 reported = true
+                DiagnosticEvents.event(DiagnosticEvents.Code.GENERATION_SHUTDOWN_TIMEOUT, id,
+                    DiagnosticEvents.Severity.ERROR)
+                recordSnapshot()
                 try { onCleanupStuck(id) } catch (_: RuntimeException) { }
+            }
+            if (nowNs() - nextSample >= 0L) {
+                sample()
+                nextSample = nowNs() + TimeUnit.SECONDS.toNanos(5)
             }
         }
     }
@@ -179,6 +326,8 @@ internal class TransportGeneration(
             !watchdog.isAlive
         }
         synchronized(lock) { phase = Phase.CLOSED }
+        DiagnosticEvents.event(DiagnosticEvents.Code.GENERATION_CLOSED, id)
+        recordSnapshot()
     }
 
     private fun retryUntil(check: () -> Boolean) {
