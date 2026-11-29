@@ -76,6 +76,7 @@ internal object DiagnosticReport {
             appendLine("UTC: ${timestamp(wall)}")
             appendLine("Local: ${timestamp(wall, zone)} (${zone.id})")
             appendLine("Process uptime: ${duration(DiagnosticEvents.processUptimeMs())}")
+            appendLine("Service uptime: ${duration(live.serviceUptimeMs)}")
             appendLine("Supervisor uptime: ${duration(live.supervisorUptimeMs)}")
             appendLine("UI state: ${ConnectionStateHolder.connectionState.value}")
             appendLine("End-to-end availability: not measured")
@@ -104,6 +105,7 @@ internal object DiagnosticReport {
                 g.reason?.let { appendLine("Retirement reason: $it (from ${g.stoppedFrom})") }
             }
             appendLine()
+            if (live.supervisorUptimeMs == null) appendLine("Supervisor inactive; supervisor totals below refer to its last lifetime.")
             appendLine("Supervisor attempts: ${live.serviceAttempts}; process attempts: ${live.processAttempts}")
             appendLine("Supervisor reconnect attempts: ${(live.serviceAttempts - 1).coerceAtLeast(0)}")
             live.lastRetirement?.let {
