@@ -51,8 +51,8 @@ internal object DiagnosticReport {
             else pkg?.versionCode?.toLong()
         val power = context.getSystemService(PowerManager::class.java)
         val network = runCatching {
-            val cm = context.getSystemService(ConnectivityManager::class.java)
-            val active = cm?.activeNetwork ?: return@runCatching "none"
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return@runCatching "unknown"
+            val active = cm.activeNetwork ?: return@runCatching "none"
             val caps = cm.getNetworkCapabilities(active) ?: return@runCatching "unknown"
             val types = listOf(
                 NetworkCapabilities.TRANSPORT_WIFI to "Wi-Fi",
