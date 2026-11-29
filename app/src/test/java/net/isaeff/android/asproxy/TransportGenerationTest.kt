@@ -129,6 +129,18 @@ class TransportGenerationTest {
             socket.close()
         }
         assertEquals(TransportGeneration.Phase.CLOSED, first.currentPhase)
+        val closed = first.snapshot()
+        assertTrue(closed.socks.invariantHolds())
+        assertEquals(1L, closed.socks.accepted)
+        assertEquals(1L, closed.socks.completed)
+        assertEquals(0, closed.socks.occupied)
+        assertEquals(closed.socks.limit, closed.socks.free)
+        assertEquals(0, closed.socks.clients)
+        assertEquals(0, closed.socks.peers)
+        assertEquals(0, closed.socks.tasks)
+        assertEquals(0, closed.forwarded)
+        assertEquals(0, closed.sshThreads)
+        assertFalse(closed.socks.listenerRunning)
         val replacement = TransportGeneration(port, System::nanoTime, {})
         replacement.startWatchdog()
         try {
