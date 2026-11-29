@@ -146,6 +146,7 @@ class SocksForegroundService : Service() {
             keystoreTunnelManager = manager
             ConnectionStateHolder.setState(ConnectionState.CONNECTING)
             ConnectionStateHolder.setTrafficBytes(0, 0)
+            DiagnosticEvents.event(DiagnosticEvents.Code.SERVICE_START)
             manager.start()
             Log.i("AAP2-P0", "BOOT_TUNNEL_STARTED port=" + profile.remotePort)
             return START_STICKY
@@ -283,6 +284,7 @@ class SocksForegroundService : Service() {
             ConnectionStateHolder.setState(ConnectionState.DISCONNECTED)
             ConnectionStateHolder.setTrafficBytes(0, 0)
         }
+        DiagnosticEvents.event(DiagnosticEvents.Code.SERVICE_STOP)
         AAPLog.append("AAP2 proxy stopped")
         super.onDestroy()
     }
