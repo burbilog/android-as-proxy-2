@@ -155,6 +155,49 @@ If you automate via `-j`/`--json`, treat all states other than
 `revoked` as reserved; do not infer availability from expired PINs or
 absent listeners. See [S2_APPROVAL.md](S2_APPROVAL.md#reserved-socks5-ports-manual-reclamation-policy).
 
+## Diagnose an approved phone's reverse SOCKS5 listener
+
+`aap2ctl list` is passive: UP means only that the kernel currently has
+an IPv4 loopback TCP listener on the reserved port. To actively check
+whether a SOCKS5 no-authentication greeting returns through the tunnel:
+
+```sh
+sudo aap2ctl probe ID
+sudo aap2ctl probe ID --timeout 5 --json
+```
+
+Replace ID with the exact approved device ID from `aap2ctl list`.
+The command validates the managed account and unambiguous reserved port,
+then connects only to `127.0.0.1` on that port. The socket operations
+share a single monotonic deadline (0.1–30 seconds; default 5).
+Enrollment metadata and SSH configuration are not changed.
+
+Status values:
+
+- `tcp_refused`, `tcp_timeout`, `tcp_error`: TCP connection did not succeed.
+- `greeting_eof`, `greeting_timeout`, `greeting_error`: TCP connected,
+  but the two-byte reply could not be read in full.
+- `greeting_invalid`: reply was not SOCKS5/no-authentication.
+- `greeting_ok`: the expected SOCKS5 greeting was received.
+
+Exit status 0 means only `greeting_ok`; 1 means a failed probe or
+refused/invalid device selection. JSON includes the separately sampled
+`listener_up` (true, false or null when unknown), `status`, `stage`,
+`elapsed_ms` and `end_to_end_verified: false`. Invalid CLI syntax
+exits 2. Metadata/validation errors return the usual JSON error object.
+
+Neither a passive listener nor a successful greeting proves the identity
+of the endpoint, SOCKS CONNECT, DNS or payload transfer. A greeting EOF
+can also occur during connection-limit saturation. For an end-to-end
+check in a controlled laboratory, use the allocated SOCKS endpoint with
+curl against a known test service reachable from the phone. There is no
+default external destination, periodic polling or automatic restart.
+
+Do not revoke enrollment, restart global sshd or kill all processes for
+a username as a response to a single failed probe. Targeted reconnect
+requires separate validation of the live SSH connection and PID-safe
+signalling. See [the RC3 plan](../docs/RC3_TRANSPORT_RELIABILITY_PLAN.md#12-server-side-diagnostics-and-recovery-d8).
+
 ## Update server files
 
 From the same reviewed checkout:
