@@ -56,9 +56,13 @@ internal object DiagnosticEvents {
         val history = DiagnosticHistory(directory = {
             File(app.createDeviceProtectedStorageContext().noBackupFilesDir, "diagnostics-v1")
         })
-        state = State(history, UUID.randomUUID().toString(), SystemClock.elapsedRealtime())
-        history.start()
-        event(Code.APP_START)
+        try {
+            history.start()
+            state = State(history, UUID.randomUUID().toString(), SystemClock.elapsedRealtime())
+            event(Code.APP_START)
+        } catch (_: RuntimeException) {
+            // Diagnostics must not block Direct Boot or startup.
+        }
     }
 
     fun event(code: Code, generation: Long? = null, severity: Severity = Severity.INFO,
@@ -78,9 +82,11 @@ internal object DiagnosticEvents {
             }
         }
         current.history.offer(line)
-        Log.println(if (severity == Severity.INFO) Log.INFO else if (severity == Severity.WARN)
-            Log.WARN else Log.ERROR, "AAP2-DIAG", line)
-        AAPLog.appendStructured(line)
+        try {
+            Log.println(if (severity == Severity.INFO) Log.INFO else if (severity == Severity.WARN)
+                Log.WARN else Log.ERROR, "AAP2-DIAG", line)
+            AAPLog.appendStructured(line)
+        } catch (_: RuntimeException) { /* Best-effort UI and Logcat mirrors. */ }
     }
 
     fun counters(): DiagnosticHistory.Counters? = state?.history?.counters()
