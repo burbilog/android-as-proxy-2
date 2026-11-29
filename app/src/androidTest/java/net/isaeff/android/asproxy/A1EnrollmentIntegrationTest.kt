@@ -62,6 +62,48 @@ class A1EnrollmentIntegrationTest {
         return Invitation(user, pin, fingerprint)
     }
 
+    // Confirm the Android socket implementation uses tracked Socket.close()
+    // when a JSch-style channel stream is closed, not just on the host JVM.
+    @Test
+    fun rc3ForwardedSocketStreamClosureAndThreadFencing() {
+        val loopback = java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        java.net.ServerSocket(0, 16, loopback).use { listener ->
+            listener.soTimeout = 5000
+            val factory = ForwardedSocketFactory(listener.localPort, capacity = 1)
+            try {
+                repeat(20) { index ->
+                    val client = factory.createSocket("127.0.0.1", listener.localPort)
+                    listener.accept().use { peer ->
+                        peer.soTimeout = 5000
+                        assertEquals(1, factory.snapshot().sockets)
+                        if (index % 2 == 0) client.getInputStream().close()
+                        else client.getOutputStream().close()
+                        assertTrue(client.isClosed)
+                        assertEquals(-1, peer.getInputStream().read())
+                        assertEquals(0, factory.snapshot().sockets)
+                    }
+                }
+                val active = factory.createSocket("127.0.0.1", listener.localPort)
+                listener.accept().use { peer ->
+                    peer.soTimeout = 5000
+                    factory.close()
+                    assertTrue(active.isClosed)
+                    assertEquals(-1, peer.getInputStream().read())
+                    assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
+                }
+            } finally { factory.close() }
+        }
+        val threads = SshGenerationThreads()
+        val ran = AtomicBoolean()
+        val late = threads.newThread { ran.set(true) }
+        threads.seal()
+        assertTrue(threads.awaitTermination(1, TimeUnit.SECONDS))
+        assertTrue(runCatching { late.start() }.exceptionOrNull() is
+            java.util.concurrent.RejectedExecutionException)
+        assertFalse(ran.get())
+        Log.i("AAP2-A1", "RC3_FORWARDED_SOCKET_AND_THREAD_FENCE_OK")
+    }
+
     @Test
     fun a1_0_malformedServerJsonRejectedBeforeProvisioning() {
         val client = EnrollmentClient(context)
