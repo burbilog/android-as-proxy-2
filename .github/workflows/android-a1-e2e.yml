@@ -7,6 +7,8 @@ on:
       - 'app/**'
       - 'server/**'
       - 'scripts/ci-a1-*.sh'
+      - 'scripts/rc3-chaos.py'
+      - 'scripts/test_rc3_chaos.py'
       - '.github/workflows/android-a1-e2e.yml'
   workflow_dispatch:
 
@@ -46,6 +48,7 @@ jobs:
           chmod +x ./gradlew
           sh -n scripts/ci-a1-server.sh
           bash -n scripts/ci-a1-android.sh
+          python3 -m unittest discover -s scripts -p test_rc3_chaos.py
           ./gradlew --no-daemon :app:assembleGithubDebug :app:assembleGithubDebugAndroidTest
       - name: Install disposable CI SSH/PAM prerequisites
         run: |
