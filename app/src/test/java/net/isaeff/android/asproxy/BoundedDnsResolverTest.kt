@@ -93,4 +93,43 @@ class BoundedDnsResolverTest {
         awaitCondition { resolver.snapshot().outstanding == 0 }
         assertEquals(0L, resolver.snapshot().failures)
     }
+
+    @Test fun elapsedDeadlineCanExpireBeforeBlockedResolverReturns() {
+        val clock = java.util.concurrent.atomic.AtomicLong()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        val userLane = BoundedDnsResolver(1, lookup = {
+            entered.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+            arrayOf(address)
+        })
+        val sshLane = BoundedDnsResolver(1, lookup = { arrayOf(address) })
+        val error = AtomicReference<Throwable?>()
+        val caller = Thread {
+            try {
+                userLane.resolve("user.invalid", 15_000L, deadlineClock = clock::get)
+                error.set(AssertionError("Expected elapsed DNS deadline"))
+            } catch (e: Throwable) {
+                error.set(e)
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            // Simulate elapsed time advancing across device sleep.
+            clock.set(TimeUnit.SECONDS.toNanos(16))
+            caller.join(5000)
+            assertFalse(caller.isAlive)
+            assertTrue(error.get() is SocketTimeoutException)
+            assertEquals(1, userLane.snapshot().outstanding)
+            assertEquals(1, userLane.snapshot().detached)
+            // A distinct SSH lane still has capacity while the user lane
+            // is exhausted by a non-cooperative platform lookup.
+            assertArrayEquals(arrayOf(address), sshLane.resolve("ssh.invalid", 5000))
+        } finally {
+            release.countDown()
+            caller.interrupt()
+        }
+        awaitCondition { userLane.snapshot().outstanding == 0 }
+    }
 }

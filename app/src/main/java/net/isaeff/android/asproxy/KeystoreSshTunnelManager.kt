@@ -3,6 +3,7 @@ package net.isaeff.android.asproxy
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.SystemClock
 import android.util.Log
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
@@ -34,6 +35,7 @@ internal class KeystoreSshTunnelManager(
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     @Volatile private var session: Session? = null
+    @Volatile private var activeTransport: OwnedSshSocket? = null
     private var job: Job? = null
     private val lifecycleLock = Any()
     @Volatile private var destroyed = false
@@ -98,6 +100,7 @@ internal class KeystoreSshTunnelManager(
                 // Keep events arriving during connect(): they should wake the next retry.
                 networkAvailable.tryReceive()
                 var next: Session? = null
+                var transport: OwnedSshSocket? = null
                 var hourlyRetry = false
                 var pinned: VerifiedSshHostKey.PinnedClient? = null
                 var loadingIdentity = identity == null
@@ -117,8 +120,15 @@ internal class KeystoreSshTunnelManager(
                     jsch.addIdentity(sshIdentity, null)
                     val attempt = jsch.getSession(profile.username, profile.host, profile.sshPort)
                     next = attempt
-                    if (!publishWhileRunning { session = attempt }) break
+                    val owned = OwnedSshSocket(BoundedDnsResolver.ssh,
+                        nowNs = SystemClock::elapsedRealtimeNanos)
+                    transport = owned
+                    if (!publishWhileRunning {
+                            session = attempt
+                            activeTransport = owned
+                        }) break
                     coroutineContext.ensureActive()
+                    attempt.setSocketFactory(owned)
                     VerifiedSshHostKey.configurePinnedHostKey(attempt, profile.verifiedHostKey)
                     attempt.setConfig("StrictHostKeyChecking", "yes")
                     attempt.setConfig("PreferredAuthentications", "publickey")
@@ -141,7 +151,8 @@ internal class KeystoreSshTunnelManager(
                     retryMs = 5_000L
                     while (isActive) {
                         delay(5_000L)
-                        if (!attempt.isConnected) throw JSchException("SSH connection lost")
+                        if (owned.isClosed || !attempt.isConnected)
+                            throw JSchException("SSH connection lost")
                     }
                 } catch (_: CancellationException) {
                     break
@@ -182,8 +193,14 @@ internal class KeystoreSshTunnelManager(
                     }
                 } finally {
                     forwardReady = false
+                    // Close even a partial JSch connect before disconnect(),
+                    // which may return early for a not-yet-connected session.
+                    transport?.close()
                     next?.disconnect()
-                    session = null
+                    synchronized(lifecycleLock) {
+                        if (session === next) session = null
+                        if (activeTransport === transport) activeTransport = null
+                    }
                 }
                 if (!isActive) break
                 if (hourlyRetry) {
@@ -225,6 +242,7 @@ internal class KeystoreSshTunnelManager(
             callbackRegistered = false
         }
         forwardReady = false
+        activeTransport?.close()
         session?.disconnect()
         session = null
         scope.cancel()
