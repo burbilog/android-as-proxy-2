@@ -66,6 +66,14 @@ for spec in jsch:21123 sshj:21124; do
     rc=1
   fi
 done
+# Separate JVM: direct forwarded channels with no local TCP listener.
+if timeout 180s java -cp "$cp" net.isaeff.aap2.experiment.DirectChannelComparison \
+    "$user" 21122 21124 "$tmp"; then
+  echo "QUALIFICATION_DIRECT status=passed"
+else
+  echo "QUALIFICATION_DIRECT status=failed"
+  rc=1
+fi
 if (( rc != 0 )); then
   sudo tail -n 100 "$tmp/sshd.log" || true
 fi
