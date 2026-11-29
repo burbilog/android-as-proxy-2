@@ -161,10 +161,10 @@ class ProbeCommandTests(unittest.TestCase):
                  mock.patch.object(aap, 'read_metadata', return_value=record), \
                  mock.patch.object(aap, 'check_real_identity'), \
                  mock.patch.object(aap, 'all_records', return_value=iter([record, other] if duplicate else [record])), \
-                 mock.patch.object(aap, 'socks_greeting') as probe, \
-                 self.assertRaises(aap.SetupError):
-                aap.probe_enrollment(types.SimpleNamespace(
-                    enrollment_id=record['id'], timeout=2.0))
+                 mock.patch.object(aap, 'socks_greeting') as probe:
+                with self.assertRaises(aap.SetupError):
+                    aap.probe_enrollment(types.SimpleNamespace(
+                        enrollment_id=record['id'], timeout=2.0))
                 probe.assert_not_called()
 
     def test_invalid_deadlines_refused(self):
