@@ -23,6 +23,12 @@ jobs:
       - name: Compile isolated JVM fixture
         run: |
           mvn -B -ntp -f experiments/sshj/pom.xml compile dependency:build-classpath -Dmdep.outputFile=classpath.txt
+      - name: Ensure OpenSSH server is available on the disposable runner
+        run: |
+          if ! test -x /usr/sbin/sshd; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
       - name: Compare reverse forwarding against isolated OpenSSH
         env:
           AAP2_DISPOSABLE_SSHJ_TEST: 'YES'
