@@ -28,6 +28,7 @@ internal class TransportGeneration(
     private var deadlineNs: Long? = null
     private var stoppedNs: Long? = null
     private var reason: StopReason? = null
+    private var stoppedFrom: Phase? = null
     private var forwarded: ForwardedSocketFactory? = null
     private val stopSignal = CountDownLatch(1)
     private val closeStarted = CountDownLatch(1)
@@ -48,6 +49,7 @@ internal class TransportGeneration(
 
     val stopReason: StopReason? get() = synchronized(lock) { reason }
     val currentPhase: Phase get() = synchronized(lock) { phase }
+    val failurePhase: Phase get() = synchronized(lock) { stoppedFrom ?: phase }
 
     private val watchdog = Thread(::watch, "AAP2-generation-$id-watchdog").apply { isDaemon = true }
 
@@ -58,7 +60,7 @@ internal class TransportGeneration(
     }
 
     data class Snapshot(
-        val id: Long, val phase: Phase, val reason: StopReason?,
+        val id: Long, val phase: Phase, val reason: StopReason?, val stoppedFrom: Phase?,
         val ageMs: Long, val sshUptimeMs: Long?,
         val socks: Socks5ProxyServer.Snapshot,
         val sshThreads: Int, val forwarded: Int, val creating: Int
@@ -68,14 +70,15 @@ internal class TransportGeneration(
         val now = nowNs()
         return synchronized(lock) {
             val forwarding = forwarded?.snapshot()
-            Snapshot(id, phase, reason, TimeUnit.NANOSECONDS.toMillis((now - createdNs).coerceAtLeast(0)),
+            Snapshot(id, phase, reason, stoppedFrom, TimeUnit.NANOSECONDS.toMillis((now - createdNs).coerceAtLeast(0)),
                 connectedNs?.let { TimeUnit.NANOSECONDS.toMillis(((stoppedNs ?: now) - it).coerceAtLeast(0)) },
                 proxy.snapshot(), threads.liveCount(), forwarding?.sockets ?: 0, forwarding?.creating ?: 0)
         }
     }
 
     private var lastPeriodicNs = createdNs
-    private var lastTimeoutCounts = emptyMap<Socks5ProxyServer.CloseReason, Long>()
+    private val lastTimeoutCounts = mutableMapOf<Socks5ProxyServer.CloseReason, Long>()
+    private val lastTimeoutReportNs = mutableMapOf<Socks5ProxyServer.CloseReason, Long>()
     private var saturated = false
     private var invariantFailed = false
     private var lastRejected = 0L
@@ -89,7 +92,7 @@ internal class TransportGeneration(
         val full = stats.free == 0
         var transition = false
         if (full != saturated || (stats.rejected > lastRejected && !saturated)) {
-            val code = if (full || stats.rejected > lastRejected)
+            val code = if (full || !saturated)
                 DiagnosticEvents.Code.SOCKS_LIMIT_REACHED else DiagnosticEvents.Code.SOCKS_LIMIT_RECOVERED
             DiagnosticEvents.event(code, id, DiagnosticEvents.Severity.INFO,
                 DiagnosticEvents.Field.number(DiagnosticEvents.Key.REJECTED, stats.rejected))
@@ -106,13 +109,16 @@ internal class TransportGeneration(
             Socks5ProxyServer.CloseReason.DNS_TIMEOUT, Socks5ProxyServer.CloseReason.CONNECT_TIMEOUT,
             Socks5ProxyServer.CloseReason.HALF_CLOSE_TIMEOUT, Socks5ProxyServer.CloseReason.WRITE_STALL)) {
             val count = stats.terminations[reason] ?: 0L
-            if (count > (lastTimeoutCounts[reason] ?: 0L)) {
+            val lastReport = lastTimeoutReportNs[reason]
+            if (count > (lastTimeoutCounts[reason] ?: 0L) &&
+                (lastReport == null || now - lastReport >= TimeUnit.SECONDS.toNanos(60))) {
+                lastTimeoutCounts[reason] = count
+                lastTimeoutReportNs[reason] = now
                 DiagnosticEvents.event(DiagnosticEvents.Code.valueOf(reason.name), id,
                     DiagnosticEvents.Severity.WARN, DiagnosticEvents.Field.number(DiagnosticEvents.Key.COUNT, count))
                 transition = true
             }
         }
-        lastTimeoutCounts = stats.terminations
         val invalid = !stats.invariantHolds()
         if (invalid && !invariantFailed) {
             DiagnosticEvents.event(DiagnosticEvents.Code.RESOURCE_INVARIANT_FAILED, id,
@@ -132,7 +138,7 @@ internal class TransportGeneration(
         val user = BoundedDnsResolver.user.snapshot()
         val ssh = BoundedDnsResolver.ssh.snapshot()
         val writer = DiagnosticEvents.counters()
-        val numbers = listOf(
+        val numbers = listOf<Pair<DiagnosticEvents.Key, Number>>(
             DiagnosticEvents.Key.GENERATION_AGE_MS to state.ageMs,
             DiagnosticEvents.Key.LIMIT to s.limit, DiagnosticEvents.Key.OCCUPIED to s.occupied,
             DiagnosticEvents.Key.FREE to s.free, DiagnosticEvents.Key.HANDSHAKE to s.handshake,
@@ -158,7 +164,12 @@ internal class TransportGeneration(
             numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.DROPPED, it.dropped))
             numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.WRITER_FAILURES, it.failures))
         }
+        for (reason in Socks5ProxyServer.CloseReason.values()) {
+            numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.valueOf("TERM_" + reason.name),
+                s.terminations[reason] ?: 0L))
+        }
         numbers.add(DiagnosticEvents.Field.symbol(DiagnosticEvents.Key.PHASE, state.phase))
+        state.stoppedFrom?.let { numbers.add(DiagnosticEvents.Field.symbol(DiagnosticEvents.Key.STOPPED_FROM, it)) }
         state.reason?.let { numbers.add(DiagnosticEvents.Field.symbol(DiagnosticEvents.Key.STOP_REASON, it)) }
         numbers.add(DiagnosticEvents.Field.flag(DiagnosticEvents.Key.LISTENER, s.listenerRunning))
         DiagnosticEvents.event(DiagnosticEvents.Code.TRANSPORT_SNAPSHOT, id,
@@ -204,6 +215,7 @@ internal class TransportGeneration(
     private fun seal(why: StopReason): Boolean {
         if (reason != null) return false
         reason = why
+        stoppedFrom = phase
         stoppedNs = nowNs()
         phase = Phase.STOPPING
         deadlineNs = null
