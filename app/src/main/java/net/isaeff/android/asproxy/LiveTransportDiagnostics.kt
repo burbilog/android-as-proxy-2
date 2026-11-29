@@ -26,12 +26,13 @@ internal object LiveTransportDiagnostics {
     data class Retirement(val generation: Long, val reason: TransportGeneration.StopReason?,
                           val phase: TransportGeneration.Phase?, val atWallMs: Long)
     data class Snapshot(
-        val supervisorUptimeMs: Long?, val current: TransportGeneration.Snapshot?,
+        val serviceUptimeMs: Long?, val supervisorUptimeMs: Long?, val current: TransportGeneration.Snapshot?,
         val serviceAttempts: Long, val processAttempts: Long, val service: Totals,
         val process: Totals, val lastRetirement: Retirement?, val retry: Retry?
     )
 
     private val lock = Any()
+    private var serviceStarted: Pair<Long, Long>? = null
     private var supervisorStarted: Long? = null
     private var active: TransportGeneration? = null
     private var serviceAttempts = 0L
@@ -41,8 +42,18 @@ internal object LiveTransportDiagnostics {
     private var lastRetirement: Retirement? = null
     private var retry: Retry? = null
 
+    fun serviceCreated(epoch: Long) = synchronized(lock) {
+        serviceStarted = epoch to SystemClock.elapsedRealtime()
+    }
+
+    fun serviceDestroyed(epoch: Long) = synchronized(lock) {
+        if (serviceStarted?.first == epoch) serviceStarted = null
+    }
+
     fun supervisorStarted() = synchronized(lock) {
-        check(active == null)
+        // Diagnostics must not throw into the transport supervisor. Retain
+        // an unexpected old owner rather than overwrite its observation.
+        if (active != null) return@synchronized
         supervisorStarted = SystemClock.elapsedRealtime()
         serviceAttempts = 0
         serviceClosed = Totals()
@@ -50,7 +61,7 @@ internal object LiveTransportDiagnostics {
     }
 
     fun started(generation: TransportGeneration) = synchronized(lock) {
-        check(active == null)
+        if (active != null) return@synchronized
         active = generation
         serviceAttempts++
         processAttempts++
@@ -58,9 +69,9 @@ internal object LiveTransportDiagnostics {
     }
 
     fun retired(generation: TransportGeneration) = synchronized(lock) {
-        check(active === generation)
+        if (active !== generation) return@synchronized
         val closed = generation.snapshot()
-        check(closed.phase == TransportGeneration.Phase.CLOSED)
+        if (closed.phase != TransportGeneration.Phase.CLOSED) return@synchronized
         serviceClosed = serviceClosed.plus(closed.socks)
         processClosed = processClosed.plus(closed.socks)
         lastRetirement = Retirement(closed.id, closed.reason, closed.stoppedFrom, System.currentTimeMillis())
@@ -72,14 +83,15 @@ internal object LiveTransportDiagnostics {
     }
 
     fun supervisorStopped() = synchronized(lock) {
-        check(active == null)
+        if (active != null) return@synchronized
         supervisorStarted = null
         retry = null
     }
 
     fun snapshot(): Snapshot = synchronized(lock) {
         val current = active?.snapshot()
-        Snapshot(supervisorStarted?.let { SystemClock.elapsedRealtime() - it },
+        val now = SystemClock.elapsedRealtime()
+        Snapshot(serviceStarted?.let { now - it.second }, supervisorStarted?.let { now - it },
             current, serviceAttempts, processAttempts,
             current?.let { serviceClosed.plus(it.socks) } ?: serviceClosed,
             current?.let { processClosed.plus(it.socks) } ?: processClosed,
