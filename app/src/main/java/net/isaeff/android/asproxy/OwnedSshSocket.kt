@@ -96,10 +96,17 @@ internal class OwnedSshSocket(
 
     private fun discard(socket: Socket) {
         closeQuietly(socket)
-        synchronized(lock) { if (owned === socket) owned = null }
+        synchronized(lock) {
+            if (owned === socket && socket.isClosed) owned = null
+        }
+        if (!socket.isClosed) throw SocketException("SSH socket close not confirmed")
     }
 
     fun seal() = synchronized(lock) { closed = true }
+
+    fun isRetired(): Boolean = synchronized(lock) {
+        closeStarted && (owned == null || owned?.isClosed == true)
+    }
 
     override fun close() {
         val socket = synchronized(lock) {
