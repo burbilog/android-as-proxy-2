@@ -122,9 +122,10 @@ class SocksForegroundService : Service() {
 
     private fun startKeystoreTunnel(profile: DirectBootTunnelProfile.Config): Int {
         try {
-            val manager = KeystoreSshTunnelManager(applicationContext, profile,
+            val app = applicationContext
+            val manager = KeystoreSshTunnelManager(app, profile,
                 Aap2Ports.LOCAL_SOCKS5, shouldRun = {
-                    DirectBootTunnelProfile.wantsConnection(applicationContext)
+                    DirectBootTunnelProfile.wantsConnection(app)
                 })
             // Queue durable issue work on the service lifecycle thread,
             // outside the transport publication/registry locks. A retired
@@ -159,10 +160,12 @@ class SocksForegroundService : Service() {
     private fun requestStop(startId: Int, reset: Boolean) {
         stopStartId = startId
         pendingConnect = false
+        var disabled = false
         try {
             // Persist intent before any transport cancellation or deletion.
             if (DirectBootTunnelProfile.hasProfile(this))
                 DirectBootTunnelProfile.setDesiredRunning(this, false)
+            disabled = true
         } catch (e: Exception) {
             if (reset) EnrollmentReset.failed()
             ConnectionIssueStore.report(this, ConnectionIssueStore.Reason.SERVICE)
@@ -172,7 +175,7 @@ class SocksForegroundService : Service() {
         }
         if (reset) {
             if (stopTimedOut) EnrollmentReset.failed()
-            else if (!DirectBootTunnelProfile.wantsConnection(this)) resetPending = true
+            else if (disabled) resetPending = true
         }
         val retirement = keystoreTunnelManager?.destroy()
         ConnectionStateHolder.setState(ConnectionState.DISCONNECTING)
@@ -263,10 +266,11 @@ class SocksForegroundService : Service() {
         // A replacement service may already be requested. Keep retirement
         // owned by the supervisor and fence old UI publication by epoch.
         val retiredEpoch = epoch
-        if (retirement != null) {
+        if (retirement != null || stopJob != null) {
             ConnectionStateHolder.setState(ConnectionState.DISCONNECTING)
             completionScope.launch {
-                retirement.join()
+                retirement?.join()
+                KeystoreSshTunnelManager.withIdleTransport { }
                 if (serviceEpoch == retiredEpoch) {
                     ConnectionStateHolder.setState(ConnectionState.DISCONNECTED)
                     ConnectionStateHolder.setTrafficBytes(0, 0)
