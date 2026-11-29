@@ -66,6 +66,44 @@ for spec in jsch:21123 sshj:21124; do
     rc=1
   fi
 done
+# Preserve the known stock failure as a narrow negative control, not a
+# successful qualification gate. Require the actual OpenSSH diagnostic.
+before=$(sudo wc -l "$tmp/sshd.log" | awk '{print $1}')
+stock_rc=0
+timeout 90s java -cp "$cp" net.isaeff.aap2.experiment.DirectChannelComparison \
+    "$user" 21122 21124 "$tmp" stock || stock_rc=$?
+if (( stock_rc != 0 && stock_rc != 124 )) &&
+   sudo tail -n "+$((before + 1))" "$tmp/sshd.log" | grep -F 'Invalid open failure message'; then
+  echo "QUALIFICATION_DIRECT_STOCK status=known_protocol_failure"
+else
+  echo "QUALIFICATION_DIRECT_STOCK status=unexpected_result exit=$stock_rc"
+  rc=1
+fi
+# Independent diagnostic control, no changes to library binary. This is
+# not approval to use the low-level packet workaround in production.
+if timeout 180s java -cp "$cp" net.isaeff.aap2.experiment.DirectChannelComparison \
+    "$user" 21122 21124 "$tmp" explicit; then
+  echo "QUALIFICATION_DIRECT_EXPLICIT status=passed"
+else
+  echo "QUALIFICATION_DIRECT_EXPLICIT status=failed"
+  rc=1
+fi
+# Separate process: use only stock channel confirmation and physical
+# socket ownership; no custom rejection packet is involved.
+if timeout 180s java -cp "$cp" net.isaeff.aap2.experiment.TransportAbortComparison \
+    "$user" 21122 21124 "$tmp"; then
+  echo "QUALIFICATION_ABORT status=passed"
+else
+  echo "QUALIFICATION_ABORT status=failed"
+  rc=1
+fi
+# Last test: the temporary packet-drop rules are removed by its EXIT trap.
+if bash run-blackhole.sh "$cp" "$user" "$tmp"; then
+  echo "QUALIFICATION_BLACKHOLE status=passed"
+else
+  echo "QUALIFICATION_BLACKHOLE status=failed"
+  rc=1
+fi
 if (( rc != 0 )); then
   sudo tail -n 100 "$tmp/sshd.log" || true
 fi
