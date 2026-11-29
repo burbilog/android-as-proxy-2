@@ -1,0 +1,91 @@
+name: AAP2 CI notifications
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - Android debug APK
+      - A1 disposable Android emulator / real S2 OpenSSH E2E
+      - OpenSSH S0 isolated integration
+      - S1 disposable real SSH/PIN/TTL integration
+      - S1 Python server doctor (read-only)
+      - S2 Debian 13 isolated OpenSSH enrollment gate
+      - S2 disposable real SSH approval/revoke integration
+    types: [completed]
+
+# Never check out PR code or consume its artifacts in this privileged workflow.
+# The notifications environment must allow only the master branch.
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: notifications
+    steps:
+      - name: Send ntfy notification
+        shell: bash
+        env:
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$NTFY_TOKEN" || "$NTFY_URL" != https://* ]]; then
+            echo 'Missing NTFY_TOKEN or HTTPS NTFY_URL environment secret.'
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            title='AAP2: notification test'
+            message='GitHub Actions successfully reached the notification step.'
+            click="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            tags='bell'
+            priority=3
+          else
+            # Workflow metadata is data, never shell source or an HTTP header.
+            case "$CONCLUSION" in
+              success) tags='white_check_mark'; priority=3 ;;
+              cancelled|skipped|neutral) tags='warning'; priority=3 ;;
+              *) tags='x'; priority=4 ;;
+            esac
+            title='AAP2: CI workflow completed'
+            click="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions"
+            if [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              title="AAP2 PR #$PR_NUMBER: CI workflow completed"
+            fi
+            if [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
+              click="$click/runs/$SOURCE_RUN_ID"
+            fi
+            printf -v message '%s: %s\nCommit: %.12s\nCheck other workflows before merging.' \
+              "$WORKFLOW_NAME" "$CONCLUSION" "$HEAD_SHA"
+          fi
+
+          # No redirects, insecure TLS, response body or verbose request logs.
+          # A notification failure is separate from the source CI result.
+          if ! status=$(curl --disable --silent --output /dev/null \
+              --write-out '%{http_code}' --proto '=https' \
+              --connect-timeout 10 --max-time 25 \
+              --header "Authorization: Bearer $NTFY_TOKEN" \
+              --header "Title: $title" \
+              --header "Tags: $tags" \
+              --header "Priority: $priority" \
+              --header "Click: $click" \
+              --data-binary "$message" --url "$NTFY_URL"); then
+            echo 'ntfy request failed (network or TLS error).'
+            exit 1
+          fi
+          if [[ ! "$status" =~ ^2[0-9][0-9]$ ]]; then
+            echo "ntfy returned HTTP $status."
+            exit 1
+          fi
+          echo "ntfy accepted notification (HTTP $status)."
