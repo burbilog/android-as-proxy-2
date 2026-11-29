@@ -46,6 +46,7 @@ class SocksForegroundService : Service() {
     private var resetPending = false
     private var pendingConnect = false
     private var stopTimedOut = false
+    private var disableFailed = false
     private var epoch = 0L
     private var destroyed = false
 
@@ -62,7 +63,7 @@ class SocksForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_RESET || intent?.action == ACTION_STOP) {
-            requestStop(startId, intent.action == ACTION_RESET)
+            requestStop(startId, intent?.action == ACTION_RESET)
             return START_NOT_STICKY
         }
 
@@ -166,9 +167,11 @@ class SocksForegroundService : Service() {
             if (DirectBootTunnelProfile.hasProfile(this))
                 DirectBootTunnelProfile.setDesiredRunning(this, false)
             disabled = true
+            disableFailed = false
         } catch (e: Exception) {
             if (reset) EnrollmentReset.failed()
             ConnectionIssueStore.report(this, ConnectionIssueStore.Reason.SERVICE)
+            disableFailed = true
             // Still stop the current transport; never delete credentials
             // when durable disable failed.
             resetPending = false
@@ -217,7 +220,7 @@ class SocksForegroundService : Service() {
             resetPending = false
             stopTimedOut = false
             stopJob = null
-            ConnectionIssueStore.clear(this@SocksForegroundService)
+            if (!disableFailed) ConnectionIssueStore.clear(this@SocksForegroundService)
             ConnectionStateHolder.setTrafficBytes(0, 0)
             if (pendingConnect && DirectBootTunnelProfile.wantsConnection(this@SocksForegroundService)) {
                 pendingConnect = false
