@@ -49,7 +49,7 @@ internal class TransportGeneration(
     fun startWatchdog() { watchdog.start() }
 
     fun enterPhase(next: Phase, budgetMs: Long? = null): Boolean = synchronized(lock) {
-        if (reason != null) return@synchronized false
+        if (!checkLiveDeadline()) return@synchronized false
         phase = next
         deadlineNs = budgetMs?.let { nowNs() + TimeUnit.MILLISECONDS.toNanos(it) }
         true
@@ -57,11 +57,18 @@ internal class TransportGeneration(
 
     /** Publication and the cancellation fence share this linearization point. */
     fun publishReady(block: () -> Unit): Boolean = synchronized(lock) {
-        if (reason != null) return@synchronized false
+        if (!checkLiveDeadline()) return@synchronized false
         phase = Phase.READY
         deadlineNs = null
         block()
         true
+    }
+
+    private fun checkLiveDeadline(): Boolean {
+        val deadline = deadlineNs
+        if (reason == null && deadline != null && nowNs() - deadline >= 0L)
+            seal(StopReason.DEADLINE)
+        return reason == null
     }
 
     fun startProxy(): ForwardedSocketFactory {
@@ -103,10 +110,8 @@ internal class TransportGeneration(
         // must not prevent the physical SSH transport from being closed.
         val abort = listOf(
             Thread({ transport.close() }, "AAP2-generation-$id-ssh-abort"),
-            Thread({
-                factory?.close()
-                proxy.close()
-            }, "AAP2-generation-$id-socks-abort")
+            Thread({ factory?.close() }, "AAP2-generation-$id-forward-abort"),
+            Thread({ proxy.close() }, "AAP2-generation-$id-socks-abort")
         )
         abortThreads = abort
         abort.forEach { it.isDaemon = true; it.start() }
@@ -146,11 +151,10 @@ internal class TransportGeneration(
             }
         }
         val factory = synchronized(lock) { forwarded }
-        // Normally the reader exits and performs JSch's own disconnect on
-        // socket abort. Give it a chance before invoking our one explicit
-        // disconnect; never run a second application disconnect concurrently.
-        try { threads.awaitTermination(2, TimeUnit.SECONDS) }
-        catch (_: InterruptedException) { }
+        // The reader normally exits and performs JSch's own disconnect on
+        // socket abort. Do not race that cleanup with another disconnect.
+        // If a library thread fails to exit, retain this generation.
+        retryUntil { threads.awaitTermination(1, TimeUnit.SECONDS) }
         var disconnectReturned = session == null
         try {
             session?.disconnect()
@@ -165,7 +169,7 @@ internal class TransportGeneration(
         retryUntil {
             disconnectReturned && (session == null ||
                 (!session.isConnected && session.portForwardingR.isEmpty())) &&
-                proxy.awaitTermination(1, TimeUnit.SECONDS) &&
+                transport.isRetired() && proxy.awaitTermination(1, TimeUnit.SECONDS) &&
                 (factory == null || factory.awaitTermination(1, TimeUnit.SECONDS)) &&
                 threads.awaitTermination(1, TimeUnit.SECONDS)
         }
