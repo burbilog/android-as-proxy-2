@@ -190,7 +190,8 @@ class ProbeCommandTests(unittest.TestCase):
 class RestartCommandTests(unittest.TestCase):
     def fixture(self, stack, confirm=False):
         record = {'id': '000012', 'state': 'approved', 'remote_port': 11010,
-                  'users': {aap.GROUP_PROXY: {'uid': 1234}}}
+                  'users': {aap.GROUP_PROXY: {'uid': 1234},
+                            aap.GROUP_ENROLL: {'uid': 1236}}}
         user = types.SimpleNamespace(pw_uid=1234, pw_name='aap2p000012')
         def patch(name, **kwargs):
             return stack.enter_context(mock.patch.object(aap, name, **kwargs))
@@ -200,6 +201,7 @@ class RestartCommandTests(unittest.TestCase):
         patch('check_real_identity', return_value=user)
         patch('all_records', return_value=[record])
         stack.enter_context(mock.patch.object(aap.pwd, 'getpwuid', return_value=user))
+        stack.enter_context(mock.patch.object(aap.pwd, 'getpwall', return_value=[user]))
         patch('trusted_session_executables', return_value={(1, 2)})
         inode = patch('listener_inode', return_value=345)
         owner = patch('find_session_owner', return_value=(456, 789))
@@ -276,6 +278,21 @@ class RestartCommandTests(unittest.TestCase):
                     aap.restart_enrollment(f.args)
                 f.opened.assert_not_called()
                 f.sent.assert_not_called()
+
+    def test_duplicate_nss_or_temporary_uid_refused(self):
+        for overlap in ('nss', 'temporary'):
+            with self.subTest(overlap=overlap), contextlib.ExitStack() as stack:
+                f = self.fixture(stack, confirm=True)
+                if overlap == 'nss':
+                    stack.enter_context(mock.patch.object(aap.pwd, 'getpwall',
+                        return_value=[types.SimpleNamespace(pw_uid=1234, pw_name='aap2p000012'),
+                                      types.SimpleNamespace(pw_uid=1234, pw_name='ordinary')]))
+                else:
+                    f.record['users'][aap.GROUP_ENROLL]['uid'] = 1234
+                with self.assertRaises(aap.SetupError):
+                    aap.restart_enrollment(f.args)
+                f.sent.assert_not_called()
+                f.opened.assert_not_called()
 
     def test_pidfd_open_failure_has_no_numeric_fallback(self):
         with contextlib.ExitStack() as stack:
