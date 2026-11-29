@@ -62,6 +62,75 @@ reports this observation; any warning/failure keeps R14 open. JSch's
 current forwarded-channel EOF behavior requires investigation if this
 fails. No change to the library is included in this harness.
 
+## Confirmed emulator result and unresolved R14 gate
+
+The [PR #53 E2E run](https://github.com/burbilog/android-as-proxy-2/actions/runs/46296963676)
+tested head `bf12172b774efbad08400a9a1a766b14e0144d27` with JSch 2.28.8.
+Five target fixture tests passed, all 320 seeded operations completed
+without errors, and both greeting/relay capacities recovered to 64/64
+after the workload (37.174 seconds total). R14 **failed in both directions**:
+
+- Client-first: target verified the request and received EOF; client got
+  `short read: 0/4096` instead of the response.
+- Target-first: client reported `[Errno 107] Transport endpoint is not connected`;
+  no target-first verified payload was recorded.
+
+These are emulator results, not physical-device acceptance. Capacity
+recovery is not proof of correct half-close.
+
+The pinned JSch sources support the observed failure:
+[`ChannelForwardedTCPIP.run()`](https://github.com/mwiede/jsch/blob/jsch-2.28.8/src/main/java/com/jcraft/jsch/ChannelForwardedTCPIP.java)
+sends EOF on local input exhaustion and then unconditionally disconnects.
+[`Channel.eof_remote()`](https://github.com/mwiede/jsch/blob/jsch-2.28.8/src/main/java/com/jcraft/jsch/Channel.java)
+calls `IO.out_close()`, which closes the ordinary socket output stream
+(and therefore the socket). As of the review on 2026-11-30, upstream
+Latest was still 2.28.8 and upstream master retained both behaviors.
+The SOCKS worker cleanup alone cannot correct them. The failure has not
+been separately reproduced on RC2 hardware.
+
+A socket factory wrapper could map remote EOF to output half-shutdown,
+but cannot prevent the library's unconditional disconnect on local EOF
+or preserve remote EOF delivery in both directions. Do not mask this by
+delaying EOF, increasing timeouts or introducing a new protocol.
+
+Preferred follow-up for maintainer approval: a minimal upstream JSch
+fix scoped to socket-backed reverse channels, with an independent
+OpenSSH reproducer, directional EOF/half-shutdown, terminal cleanup
+on fatal error/channel close/session abort, no surviving worker/socket,
+and compatibility tests for both EOF orders and concurrent close/rekey.
+Avoid changing other channels' stream ownership semantics. Whether
+to use a reviewed local build of the existing library while waiting
+for upstream or wait for an upstream release is a separate explicit
+dependency decision. No library change or upstream publication is
+authorized by this test PR. R14 remains a candidate-readiness blocker
+unless resolved or the requirement is explicitly revised.
+
+## Repeated generation retirement
+
+The disposable Android CI also exercises three additional targeted
+server disconnects with eight held greetings and eight verified active
+relays in each cycle. It requires EOF/reset on every old client socket,
+successful HTTP through the restored tunnel, and fresh 64/64 greeting
+and relay capacity with excess rejection after each reconnect.
+The harness stops on failure and captures evidence before any further
+restart. This test is not a physical network blackhole or Wi-Fi test.
+
+For a spare lab device, the read-only workload helpers are also usable
+independently:
+
+```sh
+python3 scripts/rc3-chaos.py hold --port ALLOCATED_PORT --target LAB_IPV4 \
+  --concurrency 16 --timeout 15
+python3 scripts/rc3-chaos.py capacity --port ALLOCATED_PORT --target LAB_IPV4 --settle 5
+```
+
+Run the hold command in one terminal; only after the `held_ready` event
+may an administrator deliberately terminate the identified test
+connection in another terminal. Hold expects closure within a shared
+deadline, not merely successful TCP sends. The capacity command is for
+use after old clients close and actual reconnection is verified.
+Neither helper invokes a restart.
+
 ## Physical acceptance (not executed by this PR)
 
 Record exact source commit, APK version/certificate, Android model and

@@ -78,5 +78,36 @@ class TargetTests(unittest.TestCase):
                 chaos.exact(b, 2)
 
 
+class ClosureTests(unittest.TestCase):
+    def test_all_old_sockets_must_close(self):
+        with contextlib.ExitStack() as stack:
+            pairs = [socket.socketpair() for _ in range(4)]
+            for pair in pairs:
+                for sock in pair:
+                    stack.enter_context(sock)
+            pending = {a for a, _ in pairs}
+            for _, b in pairs:
+                b.close()
+            chaos.wait_for_socket_closure(pending, 1)
+            self.assertEqual(pending, set())
+
+    def test_one_surviving_socket_is_failure(self):
+        with contextlib.ExitStack() as stack:
+            a, b = [stack.enter_context(sock) for sock in socket.socketpair()]
+            c, d = [stack.enter_context(sock) for sock in socket.socketpair()]
+            pending = {a, c}
+            b.close()
+            with self.assertRaises(TimeoutError):
+                chaos.wait_for_socket_closure(pending, 0.1)
+            self.assertEqual(pending, {c})
+
+    def test_unexpected_payload_is_not_closure(self):
+        a, b = socket.socketpair()
+        with a, b:
+            b.sendall(b"x")
+            with self.assertRaises(ValueError):
+                chaos.wait_for_socket_closure({a}, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

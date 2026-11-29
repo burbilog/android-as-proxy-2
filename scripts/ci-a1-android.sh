@@ -108,6 +108,7 @@ cleanup() {
   adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-ui-verified-go; touch files/a1-ci-ui-release; touch files/a1-ci-release-test; touch files/a1-ci-release-upgrade-test; touch files/a1-ci-release-disconnect-test'" \
     >/dev/null 2>&1 || true
   if [ -n "${WATCH_PID:-}" ]; then kill "$WATCH_PID" >/dev/null 2>&1 || true; fi
+  if [ -n "${HOLD_PID:-}" ]; then kill "$HOLD_PID" >/dev/null 2>&1 || true; fi
   if [ -n "${CHAOS_PID:-}" ]; then kill "$CHAOS_PID" >/dev/null 2>&1 || true; fi
   kill "$HTTP_PID" >/dev/null 2>&1 || true
 }
@@ -369,6 +370,64 @@ if ! python3 "$ROOT/scripts/rc3-chaos.py" run --port "$PORT" --target 10.0.2.2 \
   exit 1
 fi
 echo 'RC3 PASS: baseline and recovered 64 greeting/relay capacity after seeded mixed traffic'
+# Repeated generation replacement with old clients still holding live
+# greetings and payload-verified relays. No Activity, instrumentation or
+# service restart is used. Do not reset again on an unexpected failure.
+rc3_failure_evidence() {
+  sudo aap2ctl list --json >&2 || true
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  sudo ss -lntp | grep ":$PORT" >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+}
+for cycle in 1 2 3; do
+  hold_log="/tmp/aap2-rc3-hold-$cycle.jsonl"
+  python3 "$ROOT/scripts/rc3-chaos.py" hold --port "$PORT" --target 10.0.2.2 \
+    --concurrency 16 --timeout 15 > "$hold_log" &
+  HOLD_PID=$!
+  READY=0
+  for i in $(seq 1 50); do
+    if grep -q '"event": "held_ready"' "$hold_log"; then READY=1; break; fi
+    kill -0 "$HOLD_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [ "$READY" != 1 ]; then
+    cat "$hold_log" >&2
+    rc3_failure_evidence
+    exit 1
+  fi
+  if ! sudo aap2ctl restart "$ID" --confirm --json | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+assert r["status"] == "signal_sent" and r["old_process_exited"], r
+'; then
+    rc3_failure_evidence
+    exit 1
+  fi
+  if ! wait "$HOLD_PID"; then
+    cat "$hold_log" >&2
+    rc3_failure_evidence
+    exit 1
+  fi
+  HOLD_PID=
+  cat "$hold_log"
+  SUCCESS=0
+  for i in $(seq 1 40); do
+    BODY=$(curl --noproxy '' --silent --max-time 3 \
+      --proxy "socks5h://127.0.0.1:$PORT" \
+      http://10.0.2.2:18887/ 2>/dev/null || true)
+    if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+    sleep 1
+  done
+  if [ "$SUCCESS" != 1 ] || ! python3 "$ROOT/scripts/rc3-chaos.py" capacity \
+      --port "$PORT" --target 10.0.2.2 --settle 5; then
+    echo "RC3 reconnect cycle $cycle failed" >&2
+    rc3_failure_evidence
+    exit 1
+  fi
+  echo "RC3 PASS: reconnect cycle $cycle closed all old clients and recovered full greeting/relay capacity"
+done
+
 
 # R14 is a separate, explicit compatibility observation. Current JSch
 # forwarded-channel EOF handling may close the opposite direction. Do not
