@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# This fixture runs ONLY in a disposable hosted GitHub runner.
+set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" == true && "${AAP2_DISPOSABLE_SSHJ_TEST:-}" == YES ]]
+[[ "${RUNNER_TEMP:-}" == /* && -d "$RUNNER_TEMP" ]]
+cd "$(dirname "$0")"
+tmp=$(mktemp -d "$RUNNER_TEMP/aap2-sshj.XXXXXXXX")
+cleanup() {
+  if [[ -f "$tmp/sshd.pid" ]]; then
+    sudo kill "$(cat "$tmp/sshd.pid")" || true
+  fi
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+user=$(id -un)
+[[ "$user" != root ]]
+# Refuse rather than interfere with a pre-existing service.
+python3 - <<'PY'
+import socket
+for port in (21122, 21123, 21124):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", port))
+PY
+ssh-keygen -q -t ecdsa -b 256 -N '' -f "$tmp/host"
+ssh-keygen -q -t ecdsa -b 256 -m PEM -N '' -f "$tmp/client"
+printf '[127.0.0.1]:21122 %s\n' "$(cat "$tmp/host.pub")" > "$tmp/known_hosts"
+printf 'restrict,port-forwarding,permitlisten="127.0.0.1:21123",permitlisten="127.0.0.1:21124" %s\n' \
+  "$(cat "$tmp/client.pub")" > "$tmp/authorized_keys"
+chmod 600 "$tmp/authorized_keys"
+cat > "$tmp/sshd_config" <<EOF
+Port 21122
+ListenAddress 127.0.0.1
+HostKey $tmp/host
+PidFile $tmp/sshd.pid
+AuthorizedKeysFile $tmp/authorized_keys
+AllowUsers $user
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+UsePAM yes
+AllowTcpForwarding remote
+PermitListen 127.0.0.1:21123 127.0.0.1:21124
+PermitOpen none
+GatewayPorts no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTTY no
+MaxSessions 0
+LogLevel VERBOSE
+EOF
+sudo install -d -m 0755 /run/sshd
+sudo /usr/sbin/sshd -t -f "$tmp/sshd_config"
+sudo /usr/sbin/sshd -f "$tmp/sshd_config" -E "$tmp/sshd.log"
+cp="target/classes:$(cat classpath.txt)"
+rc=0
+for spec in jsch:21123 sshj:21124; do
+  lib=${spec%%:*}
+  port=${spec##*:}
+  if timeout 90s java -cp "$cp" net.isaeff.aap2.experiment.ForwardingComparison \
+      "$lib" "$user" 21122 "$port" "$tmp"; then
+    echo "QUALIFICATION_STAGE1 lib=$lib status=expected"
+  else
+    echo "QUALIFICATION_STAGE1 lib=$lib status=failed"
+    rc=1
+  fi
+done
+if (( rc != 0 )); then
+  sudo tail -n 100 "$tmp/sshd.log" || true
+fi
+exit "$rc"
