@@ -31,6 +31,7 @@ internal class ForwardedSocketFactory(
     private val lock = Any()
     private val sockets = mutableSetOf<TrackedSocket>()
     private var creating = 0
+    private var allocating = 0
     private var sealed = false
     private val terminated = CountDownLatch(1)
 
@@ -58,9 +59,10 @@ internal class ForwardedSocketFactory(
         if (host != "127.0.0.1" || port != this.port)
             throw SocketException("Unexpected reverse-forward destination")
         synchronized(lock) {
-            if (sealed || sockets.size + creating >= capacity)
+            if (sealed || sockets.size + allocating >= capacity)
                 throw SocketException("Forwarded socket factory retired or full")
             creating++
+            allocating++
         }
         var socket: TrackedSocket? = null
         var registered = false
@@ -71,7 +73,7 @@ internal class ForwardedSocketFactory(
                 if (sealed) throw SocketException("Forwarded socket factory retired")
                 sockets.add(next)
                 registered = true
-                creating--
+                allocating--
             }
             beforeConnect?.invoke()
             next.connect(InetSocketAddress(
@@ -84,7 +86,8 @@ internal class ForwardedSocketFactory(
             socket?.let(::closeQuietly)
             throw e
         } finally {
-            if (!registered) synchronized(lock) {
+            synchronized(lock) {
+                if (!registered) allocating--
                 creating--
                 checkTermination()
             }
