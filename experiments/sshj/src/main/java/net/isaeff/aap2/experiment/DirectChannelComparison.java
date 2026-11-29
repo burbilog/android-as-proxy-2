@@ -1,6 +1,9 @@
 package net.isaeff.aap2.experiment;
 
 import net.schmizz.sshj.SSHClient;
+import net.schmizz.sshj.common.Message;
+import net.schmizz.sshj.common.SSHPacket;
+import net.schmizz.sshj.transport.Transport;
 import net.schmizz.sshj.connection.channel.Channel;
 import net.schmizz.sshj.connection.channel.OpenFailException;
 import net.schmizz.sshj.connection.channel.forwarded.ConnectListener;
@@ -74,6 +77,8 @@ public final class DirectChannelComparison {
     }
 
     private static final class Handler implements ConnectListener {
+        final Transport transport;
+        final boolean explicitReject;
         final Semaphore slots = new Semaphore(LIMIT);
         final AtomicInteger accepted = new AtomicInteger();
         final AtomicInteger rejected = new AtomicInteger();
@@ -92,6 +97,27 @@ public final class DirectChannelComparison {
                     t.setDaemon(true);
                     return t;
                 });
+
+        Handler(Transport transport, boolean explicitReject) {
+            this.transport = transport;
+            this.explicitReject = explicitReject;
+        }
+
+        void reject(Channel.Forwarded channel, String reason) throws IOException {
+            if (!explicitReject) {
+                channel.reject(OpenFailException.Reason.RESOURCE_SHORTAGE, reason);
+                return;
+            }
+            // Diagnostic control only. SSHJ 0.41.2 omits the required
+            // language-tag string in ConnectionImpl.sendOpenFailure().
+            // Use the public packet/transport API to isolate this one defect.
+            // The channel has not been confirmed or attached.
+            transport.write(new SSHPacket(Message.CHANNEL_OPEN_FAILURE)
+                    .putUInt32FromInt(channel.getRecipient())
+                    .putUInt32(OpenFailException.Reason.RESOURCE_SHORTAGE.getCode())
+                    .putString(reason)
+                    .putString(""));
+        }
 
         void sample() {
             while (sampling.get()) {
@@ -117,7 +143,7 @@ public final class DirectChannelComparison {
             try {
                 if (sealed.get() || !slots.tryAcquire()) {
                     rejected.incrementAndGet();
-                    channel.reject(OpenFailException.Reason.RESOURCE_SHORTAGE, "fixture limit");
+                    reject(channel, "fixture limit");
                     return;
                 }
                 try {
@@ -126,7 +152,7 @@ public final class DirectChannelComparison {
                 } catch (RuntimeException e) {
                     slots.release();
                     failures.incrementAndGet();
-                    channel.reject(OpenFailException.Reason.RESOURCE_SHORTAGE, "fixture worker unavailable");
+                    reject(channel, "fixture worker unavailable");
                 }
             } catch (IOException e) {
                 failures.incrementAndGet();
@@ -293,15 +319,17 @@ public final class DirectChannelComparison {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) throw new IllegalArgumentException("user ssh-port remote-port fixture");
+        if (args.length != 5 || !("stock".equals(args[4]) || "explicit".equals(args[4])))
+            throw new IllegalArgumentException("user ssh-port remote-port fixture stock|explicit");
         int sshPort = Integer.parseInt(args[1]);
         int remotePort = Integer.parseInt(args[2]);
         File fixture = new File(args[3]);
-        Handler handler = new Handler();
-        Thread sampler = new Thread(handler::sample, "fixture-thread-sampler");
-        sampler.setDaemon(true);
-        sampler.start();
         try (SSHClient ssh = new SSHClient()) {
+            Handler handler = new Handler(ssh.getTransport(), "explicit".equals(args[4]));
+            Thread sampler = new Thread(handler::sample, "fixture-thread-sampler");
+            sampler.setDaemon(true);
+            sampler.start();
+            try {
             ssh.loadKnownHosts(new File(fixture, "known_hosts"));
             ssh.setConnectTimeout(TIMEOUT);
             ssh.setTimeout(TIMEOUT);
@@ -313,7 +341,7 @@ public final class DirectChannelComparison {
             halfClose(handler, remotePort, 'T');
             saturation(handler, remotePort);
             handler.sealed.set(true);
-        } finally {
+            } finally {
             handler.sealed.set(true);
             handler.sampling.set(false);
             sampler.join(1000);
@@ -324,5 +352,6 @@ public final class DirectChannelComparison {
         System.out.printf("DIRECT_SUMMARY accepted=%d rejected=%d verified=%d peak_callbacks=%d sampled_peak_openers=%d sampled_peak_threads=%d%n",
                 handler.accepted.get(), handler.rejected.get(), handler.verified.get(),
                 handler.peakCallbacks.get(), handler.peakOpeners.get(), handler.peakThreads.get());
+        }
     }
 }
