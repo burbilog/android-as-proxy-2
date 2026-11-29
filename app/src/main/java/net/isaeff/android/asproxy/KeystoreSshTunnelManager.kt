@@ -86,7 +86,18 @@ internal class KeystoreSshTunnelManager(
             scope.launch(start = CoroutineStart.LAZY) {
                 // Cancellation while waiting for the gate cannot start a
                 // generation; cancellation after acquiring it runs finally.
-                processGate.lock()
+                val waitingSince = SystemClock.elapsedRealtime()
+                var reportedWaiting = false
+                while (!processGate.tryLock()) {
+                    if (!reportedWaiting && SystemClock.elapsedRealtime() - waitingSince >= 15_000L) {
+                        reportedWaiting = true
+                        publishWhileRunning {
+                            ConnectionStateHolder.setState(ConnectionState.RETRYING)
+                            onProblem?.invoke(ConnectionIssueStore.Reason.CLEANUP_STUCK)
+                        }
+                    }
+                    delay(500L)
+                }
                 try {
                     coroutineContext.ensureActive()
                     runLoop()
