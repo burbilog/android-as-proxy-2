@@ -17,6 +17,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
@@ -127,7 +128,7 @@ internal class KeystoreSshTunnelManager(
             var totalTx = 0L
             val retrySequence = SshFailurePolicy.RetrySequence()
             while (!destroyed && shouldRun()) {
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                currentCoroutineContext().ensureActive()
                 val gen = TransportGeneration(localPort, SystemClock::elapsedRealtimeNanos,
                     onCleanupStuck = { id ->
                         publishWhileRunning {
@@ -180,7 +181,7 @@ internal class KeystoreSshTunnelManager(
                         "127.0.0.1", gen.proxy.boundPort, forwarded)
                     ensureLive(gen)
                     val ready = synchronized(lifecycleLock) {
-                        !destroyed && generation === gen && gen.publishReady {
+                        !destroyed && generation === gen && shouldRun() && gen.publishReady {
                             ConnectionStateHolder.setState(ConnectionState.CONNECTED)
                             onHealthy?.invoke()
                         }
@@ -205,7 +206,7 @@ internal class KeystoreSshTunnelManager(
                 } catch (_: CancellationException) {
                     break
                 } catch (e: Exception) {
-                    if (destroyed || !kotlinx.coroutines.currentCoroutineContext().isActive) break
+                    if (destroyed || !currentCoroutineContext().isActive) break
                     // Explicit host rejection always takes precedence. A
                     // network/deadline retirement is a transport failure, not
                     // evidence of server rejection or local key corruption.
@@ -252,7 +253,7 @@ internal class KeystoreSshTunnelManager(
                     }
                 }
                 if (destroyed || !shouldRun()) break
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                currentCoroutineContext().ensureActive()
                 if (hourlyRetry) {
                     // Network notifications never shorten a security retry.
                     delay(SshFailurePolicy.HOURLY_RETRY_MS)
@@ -272,7 +273,7 @@ internal class KeystoreSshTunnelManager(
     }
 
     private suspend fun ensureLive(gen: TransportGeneration) {
-        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        currentCoroutineContext().ensureActive()
         if (destroyed || !shouldRun() || gen.stopReason != null)
             throw JSchException("SSH generation retired")
     }
