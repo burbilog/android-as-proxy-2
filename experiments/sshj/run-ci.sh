@@ -68,7 +68,7 @@ for spec in jsch:21123 sshj:21124; do
 done
 # Preserve the known stock failure as a narrow negative control, not a
 # successful qualification gate. Require the actual OpenSSH diagnostic.
-before=$(sudo wc -l < "$tmp/sshd.log")
+before=$(sudo wc -l "$tmp/sshd.log" | awk '{print $1}')
 stock_rc=0
 timeout 90s java -cp "$cp" net.isaeff.aap2.experiment.DirectChannelComparison \
     "$user" 21122 21124 "$tmp" stock || stock_rc=$?
