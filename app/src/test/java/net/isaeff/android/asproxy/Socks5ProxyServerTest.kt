@@ -692,4 +692,24 @@ class Socks5ProxyServerTest {
             assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
         }
     }
+
+    @Test fun unexpectedAcceptFailureSignalsSupervisorAndDoesNotSpin() {
+        val reported = java.util.concurrent.CountDownLatch(1)
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val proxy = Socks5ProxyServer(port = 0, beforeAdmission = {
+            throw java.io.IOException("fixture accept failure")
+        }, onAcceptFailure = {
+            calls.incrementAndGet()
+            reported.countDown()
+        }).also { it.start(); proxies.add(it) }
+        Socket("127.0.0.1", proxy.boundPort).use { client ->
+            client.soTimeout = 5000
+            assertTrue(reported.await(5, TimeUnit.SECONDS))
+            assertEquals(-1, client.getInputStream().read())
+        }
+        assertEquals(1, calls.get())
+        assertEquals(0, proxy.admittedConnections)
+        proxy.close()
+        assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
+    }
 }

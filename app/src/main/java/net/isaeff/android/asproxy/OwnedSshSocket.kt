@@ -2,7 +2,6 @@ package net.isaeff.android.asproxy
 
 import com.jcraft.jsch.SocketFactory
 import java.io.IOException
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketException
@@ -21,13 +20,15 @@ internal class OwnedSshSocket(
     private val connectTimeoutMs: Long = 30_000L,
     private val nowNs: () -> Long = System::nanoTime,
     private val newSocket: () -> Socket = { Socket() },
-    private val beforeConnect: (() -> Unit)? = null
+    private val beforeConnect: (() -> Unit)? = null,
+    private val onTcpConnected: (() -> Unit)? = null
 ) : SocketFactory, AutoCloseable {
     init { require(dnsTimeoutMs > 0 && connectTimeoutMs > 0) }
 
     private val lock = Any()
     private var started = false
     private var closed = false
+    private var closeStarted = false
     private var owned: Socket? = null
 
     val isClosed: Boolean get() = synchronized(lock) { closed }
@@ -73,6 +74,8 @@ internal class OwnedSshSocket(
                 requireOpen()
                 if (deadline - nowNs() <= 0L)
                     throw SocketTimeoutException("SSH TCP deadline expired")
+                onTcpConnected?.invoke()
+                requireOpen()
                 return socket
             } catch (e: IOException) {
                 last = e
@@ -93,12 +96,22 @@ internal class OwnedSshSocket(
 
     private fun discard(socket: Socket) {
         closeQuietly(socket)
-        synchronized(lock) { if (owned === socket) owned = null }
+        synchronized(lock) {
+            if (owned === socket && socket.isClosed) owned = null
+        }
+        if (!socket.isClosed) throw SocketException("SSH socket close not confirmed")
+    }
+
+    fun seal() = synchronized(lock) { closed = true }
+
+    fun isRetired(): Boolean = synchronized(lock) {
+        closeStarted && (owned == null || owned?.isClosed == true)
     }
 
     override fun close() {
         val socket = synchronized(lock) {
-            if (closed) return
+            if (closeStarted) return
+            closeStarted = true
             closed = true
             owned
         }

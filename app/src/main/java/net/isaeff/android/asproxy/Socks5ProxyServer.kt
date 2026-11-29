@@ -43,7 +43,8 @@ class Socks5ProxyServer internal constructor(
     private val dnsResolver: BoundedDnsResolver = BoundedDnsResolver.user,
     private val dnsTimeoutMs: Long = 15_000L,
     private val writeStallMs: Long = 180_000L,
-    private val nowNs: () -> Long = System::nanoTime
+    private val nowNs: () -> Long = System::nanoTime,
+    private val onAcceptFailure: (() -> Unit)? = null
 ) : AutoCloseable {
     init {
         require(maxConnections in 1..Int.MAX_VALUE / 2)
@@ -56,6 +57,7 @@ class Socks5ProxyServer internal constructor(
     private val registryLock = Any()
     private val connections = mutableSetOf<Connection>()
     private var sealed = false
+    private var closeStarted = false
     private var starting = false
     private var shutdownComplete = false
     private val rejectedCounter = AtomicLong()
@@ -192,10 +194,15 @@ class Socks5ProxyServer internal constructor(
                     continue
                 }
                 submitOwned(admitted) { handleClient(admitted) }
-            } catch (_: SocketException) {
-                if (!running) return
             } catch (_: IOException) {
-                if (!running) return
+                val unexpected = synchronized(registryLock) {
+                    val failed = !sealed
+                    sealed = true
+                    running = false
+                    failed
+                }
+                if (unexpected) onAcceptFailure?.invoke()
+                return
             }
         }
     }
@@ -612,9 +619,13 @@ class Socks5ProxyServer internal constructor(
         try { socket.close() } catch (_: IOException) { }
     }
 
+    /** Stop admission immediately without doing I/O on a lifecycle callback. */
+    internal fun sealAdmission() = synchronized(registryLock) { sealed = true }
+
     override fun close() {
         val (server, snapshot) = synchronized(registryLock) {
-            if (sealed) return
+            if (closeStarted) return
+            closeStarted = true
             sealed = true
             running = false
             val bound = listener

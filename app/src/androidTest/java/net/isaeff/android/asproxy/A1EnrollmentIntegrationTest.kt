@@ -387,8 +387,7 @@ class A1EnrollmentIntegrationTest {
         val attempts = AtomicInteger()
         val healthy = CountDownLatch(1)
         val problems = LinkedBlockingQueue<ConnectionIssueStore.Reason>()
-        val socks = Socks5ProxyServer(0).also { it.start() }
-        val recovering = KeystoreSshTunnelManager(context, profile, socks.boundPort,
+        val recovering = KeystoreSshTunnelManager(context, profile, localPort = 0,
             connectSession = { session ->
                 if (attempts.incrementAndGet() == 1) {
                     try {
@@ -411,7 +410,7 @@ class A1EnrollmentIntegrationTest {
             assertEquals(2, attempts.get())
             assertTrue("One ambiguous auth failure must not report server rejection", problems.isEmpty())
         } finally {
-            try { stopAndJoin(recovering) } finally { socks.close() }
+            stopAndJoin(recovering)
         }
         Log.i("AAP2-A1", "RC2_USERAUTH_TRANSPORT_FAILURE_FAST_RECOVERY")
 
@@ -466,6 +465,42 @@ class A1EnrollmentIntegrationTest {
             stopAndJoin(stale)
         }
         Log.i("AAP2-A1", "RC2_CANCELLED_CONNECT_CANNOT_PUBLISH")
+
+        // STOP returns before a deliberately non-cooperative connect call
+        // returns, but a second supervisor must wait for actual retirement.
+        val oldEntered = CountDownLatch(1)
+        val oldRelease = CountDownLatch(1)
+        val newEntered = CountDownLatch(1)
+        val old = KeystoreSshTunnelManager(context, profile, localPort = 0,
+            connectSession = {
+                oldEntered.countDown()
+                check(oldRelease.await(15, TimeUnit.SECONDS))
+                throw IllegalStateException("simulated blocked old connect")
+            })
+        val replacement = KeystoreSshTunnelManager(context, profile, localPort = 0,
+            connectSession = {
+                newEntered.countDown()
+                throw kotlinx.coroutines.CancellationException("test replacement reached connect")
+            })
+        try {
+            old.start()
+            assertTrue(withContext(Dispatchers.IO) { oldEntered.await(10, TimeUnit.SECONDS) })
+            val oldJob = old.destroy()
+            assertFalse("STOP must retain the unfinished job", oldJob?.isCompleted ?: true)
+            replacement.start()
+            assertFalse("Overlapping supervisor started a new SSH attempt",
+                withContext(Dispatchers.IO) { newEntered.await(700, TimeUnit.MILLISECONDS) })
+            oldRelease.countDown()
+            withTimeout(15_000) { oldJob?.join() }
+            assertTrue("Replacement did not start after old retirement",
+                withContext(Dispatchers.IO) { newEntered.await(10, TimeUnit.SECONDS) })
+        } finally {
+            oldRelease.countDown()
+            stopAndJoin(old)
+            stopAndJoin(replacement)
+        }
+        Log.i("AAP2-A1", "RC3_PROCESS_GATE_PREVENTS_OVERLAP")
+
     }
 
     @Test
