@@ -278,6 +278,22 @@ def workload(args):
     return 0 if ok else 1
 
 
+def wait_for_socket_closure(pending, timeout):
+    deadline = time.monotonic() + timeout
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("old sockets did not close within shared deadline")
+        ready, _, _ = select.select(list(pending), [], [], remaining)
+        for sock in ready:
+            try:
+                if sock.recv(1) != b"":
+                    raise ValueError("unexpected data on held socket")
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            pending.remove(sock)
+
+
 def hold_until_disconnect(args):
     """Hold real admitted sockets; an external lab operator ends the SSH session.
 
@@ -297,19 +313,7 @@ def hold_until_disconnect(args):
                 echo(sock, 0x90000000 + index, 4096)
         pending = set(held)
         event("held_ready", greetings=(len(held) + 1) // 2, relays=len(held) // 2)
-        deadline = time.monotonic() + args.timeout
-        while pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("old sockets did not close within shared deadline")
-            ready, _, _ = select.select(list(pending), [], [], remaining)
-            for sock in ready:
-                try:
-                    if sock.recv(1) != b"":
-                        raise ValueError("unexpected data on held socket")
-                except (ConnectionResetError, BrokenPipeError):
-                    pass
-                pending.remove(sock)
+        wait_for_socket_closure(pending, args.timeout)
         ok = True
     except (OSError, EOFError, ValueError) as exc:
         event("hold_error", reason=str(exc), pending=len(pending))
