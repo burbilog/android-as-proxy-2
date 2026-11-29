@@ -57,6 +57,7 @@ printf '%s\n' "$BAD_CODE_OUTPUT"
 grep -q 'OK (1 test)' <<<"$BAD_CODE_OUTPUT" ||
   { echo 'A1 activation checksum validation FAILED' >&2; exit 1; }
 echo 'A1 PASS: single-digit activation typo rejected before SSH'
+run_test rc3ForwardedSocketStreamClosureAndThreadFencing
 run_test a1_0_malformedServerJsonRejectedBeforeProvisioning
 run_test a1_1_wrongPinnedHostRejectedBeforeAuthenticationOrKeyCreation
 
