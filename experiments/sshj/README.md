@@ -76,3 +76,11 @@ cbssh is an actively developed Kotlin library (0.6.9 released
 nor does recent activity establish long-term forwarding maturity.
 Check actual release history, adopters, API stability, resource limits,
 Keystore and reverse forwarding before choosing it.
+
+## Stage 2 and direct-channel results (2026-11-30)
+
+[Android CI 46309467972](https://github.com/burbilog/android-as-proxy-2/actions/runs/46309467972) passed the real A1 enrollment test including SSHJ pin rejection and authentication with the already-approved, non-exportable Android 11 P-256 key. The later foreground service/Direct Boot checks still use JSch. This is an Android compatibility result for the restricted fixture suite, not SSHJ Direct Boot, SFTP, API 24 or production algorithm acceptance.
+
+[Direct channel CI 46309884588](https://github.com/burbilog/android-as-proxy-2/actions/runs/46309884588) passed echo and both EOF orders with the public ConnectListener. Saturation failed: OpenSSH logged `channel_input_open_failure: parse msg/lang: incomplete message`, then disconnected the entire SSH transport with `Invalid open failure message`. The released and current master SSHJ ConnectionImpl.sendOpenFailure omit the final language-tag string required by [RFC 4254 section 5.1](https://datatracker.ietf.org/doc/html/rfc4254#section-5.1). This is a real library defect, not a measured thread limit.
+
+The next diagnostic run repeats a single stock rejection as a negative control and uses an independent connection with an explicit RFC-compliant rejection packet sent through the public Transport API. The latter isolates the missing field without altering the dependency. Its passing result would NOT qualify stock SSHJ, nor authorize a permanent protocol workaround. The 128/256/512 attempt tests and sampled thread peaks remain necessary. Stock SSHJ rejection is an unresolved gate; unexpected negative-control results fail the run. Prefer an upstream correction before production adoption. No external report or patch has been submitted.
