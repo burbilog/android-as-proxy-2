@@ -1501,6 +1501,21 @@ def pidfd_exited(fd, timeout_ms=0):
     return bool(poll.poll(timeout_ms))
 
 
+def restart_identity(record):
+    user = check_real_identity(record, GROUP_PROXY)
+    uid = user.pw_uid
+    try:
+        reverse = pwd.getpwuid(uid)
+    except KeyError:
+        raise SetupError('managed UID missing from NSS')
+    names = {entry.pw_name for entry in pwd.getpwall() if entry.pw_uid == uid}
+    if uid < MIN_UID or reverse.pw_name != user.pw_name or names != {user.pw_name}:
+        raise SetupError('unsafe or ambiguous managed UID')
+    if record['users'][GROUP_ENROLL]['uid'] == uid:
+        raise SetupError('temporary and permanent UID overlap')
+    return uid
+
+
 def restart_enrollment(args):
     """Signal only a validated, pinned non-root listener owner.
 
@@ -1516,10 +1531,7 @@ def restart_enrollment(args):
             record = read_metadata(args.enrollment_id)
             if record['state'] != 'approved' or record.get('proxy_removed', False):
                 raise SetupError('restart requires a currently approved device')
-            user = check_real_identity(record, GROUP_PROXY)
-            uid = user.pw_uid
-            if uid < MIN_UID or pwd.getpwuid(uid).pw_name != user.pw_name:
-                raise SetupError('unsafe or ambiguous managed UID')
+            uid = restart_identity(record)
             port = record['remote_port']
             for other in all_records():
                 if other['id'] == record['id'] or other['state'] == 'revoked':
@@ -1537,8 +1549,7 @@ def restart_enrollment(args):
             # subsequent exit cannot retarget this descriptor to a new PID.
             if pidfd_exited(fd) or session_owner(path, uid, inode, trusted) != start:
                 raise SetupError('SSH session changed during inspection')
-            check_real_identity(record, GROUP_PROXY)
-            if (listener_inode(port, uid) != inode or
+            if (restart_identity(record) != uid or listener_inode(port, uid) != inode or
                     find_session_owner(uid, inode, trusted) != (pid, start) or
                     pidfd_exited(fd) or
                     session_owner(path, uid, inode, trusted) != start):
@@ -1546,7 +1557,7 @@ def restart_enrollment(args):
             if args.confirm:
                 signal.pidfd_send_signal(fd, signal.SIGTERM)
         # Do not hold the enrollment mutation lock while waiting for exit.
-        exited = pidfd_exited(fd, 5000) if args.confirm else False
+        exited = pidfd_exited(fd, 5000) if args.confirm else None
         status = 'signal_sent' if args.confirm else 'inspection_only'
         fields = dict(id=record['id'], remote_port=port, pid=pid,
                       status=status, old_process_exited=exited,
