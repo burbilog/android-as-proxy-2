@@ -13,18 +13,21 @@ import android.os.RemoteException
 import android.os.SystemClock
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Job
 
 /** Versioned, bounded Messenger protocol shared by the parent and :transport process. */
 internal object TransportIpc {
-    const val VERSION = 1
+    const val VERSION = 2
 
     const val IDENTIFY = 1
     const val ATTACH_PARENT = 2
     const val CHECK_EXISTING_IDENTITY = 3
     const val STOP = 4
     const val TEST_BLOCK_WORKER = 5
+    const val START = 6
 
     const val INFO = 101
     const val PARENT_ATTACHED = 102
@@ -33,6 +36,12 @@ internal object TransportIpc {
     const val PARENT_DIED = 105
     const val IDENTITY_CHECK_STARTED = 106
     const val TEST_WORKER_BLOCKED = 107
+    const val HEALTH = 108
+    const val FORWARD_READY = 109
+    const val FAILED = 110
+    const val FINAL_SNAPSHOT = 111
+    const val EVENT = 112
+    const val RETIRING = 113
     const val ERROR = 199
 
     const val KEY_VERSION = "version"
@@ -48,24 +57,199 @@ internal object TransportIpc {
     const val KEY_PARENT_TOKEN = "parent_token"
     const val KEY_SIGNATURE_SIZE = "signature_size"
 
+    const val KEY_HOST = "host"
+    const val KEY_SSH_PORT = "ssh_port"
+    const val KEY_USERNAME = "username"
+    const val KEY_REMOTE_PORT = "remote_port"
+    const val KEY_LOCAL_PORT = "local_port"
+    const val KEY_HOST_KEY = "host_key"
+    const val KEY_RETRY_ACTION = "retry_action"
+    const val KEY_LOADING_IDENTITY = "loading_identity"
+
+    const val KEY_EVENT_CODE = "event_code"
+    const val KEY_EVENT_SEVERITY = "event_severity"
+    const val KEY_EVENT_KEYS = "event_keys"
+    const val KEY_EVENT_VALUES = "event_values"
+
+    const val KEY_SESSION_CONNECTED = "session_connected"
+    const val KEY_SNAPSHOT_PRESENT = "snapshot_present"
+    const val KEY_SNAPSHOT_ID = "snapshot_id"
+    const val KEY_PHASE = "phase"
+    const val KEY_STOP_REASON = "stop_reason"
+    const val KEY_STOPPED_FROM = "stopped_from"
+    const val KEY_AGE_MS = "age_ms"
+    const val KEY_SSH_UPTIME_MS = "ssh_uptime_ms"
+    const val KEY_LIMIT = "limit"
+    const val KEY_OCCUPIED = "occupied"
+    const val KEY_FREE = "free"
+    const val KEY_HANDSHAKE = "handshake"
+    const val KEY_DNS = "dns"
+    const val KEY_CONNECT = "connect"
+    const val KEY_REPLY = "reply"
+    const val KEY_RELAY = "relay"
+    const val KEY_HALF_CLOSED = "half_closed"
+    const val KEY_CLOSING = "closing"
+    const val KEY_CLIENTS = "clients"
+    const val KEY_PEERS = "peers"
+    const val KEY_TASKS = "tasks"
+    const val KEY_ACCEPTED = "accepted"
+    const val KEY_COMPLETED = "completed"
+    const val KEY_REJECTED = "rejected"
+    const val KEY_OLDEST_MS = "oldest_ms"
+    const val KEY_WRITE_AGE_MS = "write_age_ms"
+    const val KEY_LISTENER = "listener_running"
+    const val KEY_RX = "rx"
+    const val KEY_TX = "tx"
+    const val KEY_SSH_THREADS = "ssh_threads"
+    const val KEY_FORWARDED = "forwarded"
+    const val KEY_FORWARD_CREATING = "forward_creating"
+    const val KEY_TERM_PREFIX = "termination_"
+
+    const val DNS_USER = "user"
+    const val DNS_SSH = "ssh"
+
     const val RESULT_OK = "OK"
     const val RESULT_KEYSTORE_UNAVAILABLE = "KEYSTORE_UNAVAILABLE"
     const val ERROR_BAD_VERSION = "BAD_VERSION"
     const val ERROR_BAD_GENERATION = "BAD_GENERATION"
     const val ERROR_BUSY = "BUSY"
     const val ERROR_BAD_PARENT_TOKEN = "BAD_PARENT_TOKEN"
+    const val ERROR_BAD_PROFILE = "BAD_PROFILE"
+
+    fun putSnapshot(
+        bundle: Bundle,
+        snapshot: TransportGeneration.Snapshot?,
+        sessionConnected: Boolean,
+        userDns: BoundedDnsResolver.Snapshot?,
+        sshDns: BoundedDnsResolver.Snapshot?
+    ) {
+        bundle.putBoolean(KEY_SESSION_CONNECTED, sessionConnected)
+        bundle.putBoolean(KEY_SNAPSHOT_PRESENT, snapshot != null)
+        if (snapshot != null) {
+            val socks = snapshot.socks
+            bundle.putLong(KEY_SNAPSHOT_ID, snapshot.id)
+            bundle.putString(KEY_PHASE, snapshot.phase.name)
+            bundle.putString(KEY_STOP_REASON, snapshot.reason?.name)
+            bundle.putString(KEY_STOPPED_FROM, snapshot.stoppedFrom?.name)
+            bundle.putLong(KEY_AGE_MS, snapshot.ageMs)
+            snapshot.sshUptimeMs?.let { bundle.putLong(KEY_SSH_UPTIME_MS, it) }
+            bundle.putInt(KEY_LIMIT, socks.limit)
+            bundle.putInt(KEY_OCCUPIED, socks.occupied)
+            bundle.putInt(KEY_FREE, socks.free)
+            bundle.putInt(KEY_HANDSHAKE, socks.handshake)
+            bundle.putInt(KEY_DNS, socks.dns)
+            bundle.putInt(KEY_CONNECT, socks.connect)
+            bundle.putInt(KEY_REPLY, socks.reply)
+            bundle.putInt(KEY_RELAY, socks.relay)
+            bundle.putInt(KEY_HALF_CLOSED, socks.halfClosed)
+            bundle.putInt(KEY_CLOSING, socks.closing)
+            bundle.putInt(KEY_CLIENTS, socks.clients)
+            bundle.putInt(KEY_PEERS, socks.peers)
+            bundle.putInt(KEY_TASKS, socks.tasks)
+            bundle.putLong(KEY_ACCEPTED, socks.accepted)
+            bundle.putLong(KEY_COMPLETED, socks.completed)
+            bundle.putLong(KEY_REJECTED, socks.rejected)
+            bundle.putLong(KEY_OLDEST_MS, socks.oldestMs)
+            bundle.putLong(KEY_WRITE_AGE_MS, socks.writeAgeMs)
+            bundle.putBoolean(KEY_LISTENER, socks.listenerRunning)
+            bundle.putLong(KEY_RX, socks.rx)
+            bundle.putLong(KEY_TX, socks.tx)
+            bundle.putInt(KEY_SSH_THREADS, snapshot.sshThreads)
+            bundle.putInt(KEY_FORWARDED, snapshot.forwarded)
+            bundle.putInt(KEY_FORWARD_CREATING, snapshot.creating)
+            for (reason in Socks5ProxyServer.CloseReason.values()) {
+                bundle.putLong(KEY_TERM_PREFIX + reason.name, socks.terminations[reason] ?: 0L)
+            }
+        }
+        putDns(bundle, DNS_USER, userDns)
+        putDns(bundle, DNS_SSH, sshDns)
+    }
+
+    fun readSnapshot(bundle: Bundle): TransportGeneration.Snapshot? {
+        if (!bundle.getBoolean(KEY_SNAPSHOT_PRESENT, false)) return null
+        val phaseName = bundle.getString(KEY_PHASE) ?: return null
+        val phase = runCatching { TransportGeneration.Phase.valueOf(phaseName) }.getOrNull() ?: return null
+        val reason = bundle.getString(KEY_STOP_REASON)?.let {
+            runCatching { TransportGeneration.StopReason.valueOf(it) }.getOrNull()
+        }
+        val stoppedFrom = bundle.getString(KEY_STOPPED_FROM)?.let {
+            runCatching { TransportGeneration.Phase.valueOf(it) }.getOrNull()
+        }
+        val terminations = Socks5ProxyServer.CloseReason.values().associateWith {
+            bundle.getLong(KEY_TERM_PREFIX + it.name, 0L)
+        }
+        val socks = Socks5ProxyServer.Snapshot(
+            limit = bundle.getInt(KEY_LIMIT),
+            occupied = bundle.getInt(KEY_OCCUPIED),
+            free = bundle.getInt(KEY_FREE),
+            handshake = bundle.getInt(KEY_HANDSHAKE),
+            dns = bundle.getInt(KEY_DNS),
+            connect = bundle.getInt(KEY_CONNECT),
+            reply = bundle.getInt(KEY_REPLY),
+            relay = bundle.getInt(KEY_RELAY),
+            halfClosed = bundle.getInt(KEY_HALF_CLOSED),
+            closing = bundle.getInt(KEY_CLOSING),
+            clients = bundle.getInt(KEY_CLIENTS),
+            peers = bundle.getInt(KEY_PEERS),
+            tasks = bundle.getInt(KEY_TASKS),
+            accepted = bundle.getLong(KEY_ACCEPTED),
+            completed = bundle.getLong(KEY_COMPLETED),
+            rejected = bundle.getLong(KEY_REJECTED),
+            oldestMs = bundle.getLong(KEY_OLDEST_MS),
+            writeAgeMs = bundle.getLong(KEY_WRITE_AGE_MS),
+            listenerRunning = bundle.getBoolean(KEY_LISTENER),
+            rx = bundle.getLong(KEY_RX),
+            tx = bundle.getLong(KEY_TX),
+            terminations = terminations
+        )
+        if (!socks.invariantHolds()) return null
+        return TransportGeneration.Snapshot(
+            id = bundle.getLong(KEY_SNAPSHOT_ID),
+            phase = phase,
+            reason = reason,
+            stoppedFrom = stoppedFrom,
+            ageMs = bundle.getLong(KEY_AGE_MS),
+            sshUptimeMs = if (bundle.containsKey(KEY_SSH_UPTIME_MS))
+                bundle.getLong(KEY_SSH_UPTIME_MS) else null,
+            socks = socks,
+            sshThreads = bundle.getInt(KEY_SSH_THREADS),
+            forwarded = bundle.getInt(KEY_FORWARDED),
+            creating = bundle.getInt(KEY_FORWARD_CREATING)
+        )
+    }
+
+    fun readDns(bundle: Bundle, kind: String): BoundedDnsResolver.Snapshot? {
+        val prefix = "dns_\${kind}_"
+        if (!bundle.containsKey(prefix + "outstanding")) return null
+        return BoundedDnsResolver.Snapshot(
+            outstanding = bundle.getInt(prefix + "outstanding"),
+            detached = bundle.getInt(prefix + "detached"),
+            oldestAgeMs = bundle.getLong(prefix + "oldest_ms"),
+            failures = bundle.getLong(prefix + "failures"),
+            timeouts = bundle.getLong(prefix + "timeouts"),
+            rejected = bundle.getLong(prefix + "rejected")
+        )
+    }
+
+    private fun putDns(bundle: Bundle, kind: String, snapshot: BoundedDnsResolver.Snapshot?) {
+        if (snapshot == null) return
+        val prefix = "dns_\${kind}_"
+        bundle.putInt(prefix + "outstanding", snapshot.outstanding)
+        bundle.putInt(prefix + "detached", snapshot.detached)
+        bundle.putLong(prefix + "oldest_ms", snapshot.oldestAgeMs)
+        bundle.putLong(prefix + "failures", snapshot.failures)
+        bundle.putLong(prefix + "timeouts", snapshot.timeouts)
+        bundle.putLong(prefix + "rejected", snapshot.rejected)
+    }
 }
 
-/**
- * Disposable, bound-only transport process.
- *
- * This first feasibility implementation deliberately has no SSH/SOCKS work.
- * It proves process identity, asynchronous IPC, parent Binder death and
- * child-only process termination before transport ownership is moved here.
- */
+/** One SSH/SOCKS attempt, hosted only in the disposable :transport process. */
 class TransportExecutorService : Service() {
     private val retirementRequested = AtomicBoolean(false)
     private val identityCheckStarted = AtomicBoolean(false)
+    private val attemptStarted = AtomicBoolean(false)
+    private val finishStarted = AtomicBoolean(false)
+    private val workerFinished = CountDownLatch(1)
     private val terminationDeadlineElapsedMs = AtomicLong(0)
     private val terminationSignal = CountDownLatch(1)
     private val lifecycleLock = Any()
@@ -77,39 +261,32 @@ class TransportExecutorService : Service() {
     @Volatile private var generationId: String? = null
     @Volatile private var parentToken: IBinder? = null
     @Volatile private var parentCallback: Messenger? = null
+    @Volatile private var tunnelManager: KeystoreSshTunnelManager? = null
+    @Volatile private var tunnelJob: Job? = null
+    @Volatile private var heartbeatThread: Thread? = null
 
     private val parentDeathRecipient = IBinder.DeathRecipient {
-        requestSelfTermination("PARENT_DIED", parentCallback, TransportIpc.PARENT_DIED)
+        requestRetirement("PARENT_DIED", parentCallback, TransportIpc.PARENT_DIED, 15_000L)
     }
 
     override fun onCreate() {
         super.onCreate()
-        // Pre-started independently of the IPC and transport workers. It
-        // sleeps without polling for the entire healthy lifetime, then owns
-        // the bounded hard self-exit deadline after retirement is requested.
         emergencyWatchdog = Thread({
-            var signalled = false
-            while (!signalled) {
-                try {
-                    terminationSignal.await()
-                    signalled = true
-                } catch (_: InterruptedException) {
-                    // An interrupt before retirement must not disable the watchdog.
-                }
-            }
+            try { terminationSignal.await() } catch (_: InterruptedException) { }
             while (true) {
+                if (workerFinished.count == 0L) {
+                    Process.killProcess(Process.myPid())
+                    return@Thread
+                }
                 val deadline = terminationDeadlineElapsedMs.get()
-                if (deadline == 0L) return@Thread
                 val remaining = deadline - SystemClock.elapsedRealtime()
-                if (remaining <= 0) {
+                if (deadline == 0L || remaining <= 0L) {
                     Process.killProcess(Process.myPid())
                     return@Thread
                 }
                 try {
-                    Thread.sleep(remaining)
-                } catch (_: InterruptedException) {
-                    // Recheck the elapsed-realtime deadline; never abandon retirement.
-                }
+                    workerFinished.await(minOf(remaining, 250L), TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) { }
             }
         }, "AAP2-transport-emergency-watchdog").apply {
             isDaemon = true
@@ -125,14 +302,12 @@ class TransportExecutorService : Service() {
     override fun onBind(intent: Intent?): IBinder = messenger.binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // The executor is bound-only. An accidental start must not turn it
-        // into an independently sticky service or a second foreground service.
-        requestSelfTermination("UNEXPECTED_START", null, TransportIpc.STOP_ACCEPTED)
+        requestRetirement("UNEXPECTED_START", null, TransportIpc.STOP_ACCEPTED, 300L)
         return START_NOT_STICKY
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        requestSelfTermination("UNBOUND", parentCallback, TransportIpc.STOP_ACCEPTED)
+        requestRetirement("UNBOUND", parentCallback, TransportIpc.STOP_ACCEPTED, 15_000L)
         return false
     }
 
@@ -144,28 +319,25 @@ class TransportExecutorService : Service() {
             }
             return
         }
-
         when (message.what) {
             TransportIpc.IDENTIFY -> identify(message.replyTo)
             TransportIpc.ATTACH_PARENT -> attachParent(message)
+            TransportIpc.START -> startAttempt(message)
             TransportIpc.CHECK_EXISTING_IDENTITY -> checkExistingIdentity(message)
             TransportIpc.TEST_BLOCK_WORKER -> {
                 if (!matchesGeneration(data)) {
                     send(message.replyTo, TransportIpc.ERROR) {
                         putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
                     }
-                } else {
-                    blockTestWorker(message.replyTo)
-                }
+                } else blockTestWorker(message.replyTo)
             }
             TransportIpc.STOP -> {
                 if (!matchesGeneration(data)) {
                     send(message.replyTo, TransportIpc.ERROR) {
                         putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
                     }
-                } else {
-                    requestSelfTermination("STOP_REQUESTED", message.replyTo, TransportIpc.STOP_ACCEPTED)
-                }
+                } else requestRetirement("STOP_REQUESTED", message.replyTo,
+                    TransportIpc.STOP_ACCEPTED, 15_000L)
             }
             else -> send(message.replyTo, TransportIpc.ERROR) {
                 putString(TransportIpc.KEY_ERROR_CODE, "UNKNOWN_MESSAGE")
@@ -186,8 +358,7 @@ class TransportExecutorService : Service() {
         val data = message.data ?: Bundle()
         val nextGeneration = data.getString(TransportIpc.KEY_GENERATION_ID)
         val callback = message.replyTo
-        if (nextGeneration.isNullOrBlank() ||
-            nextGeneration.length > 64 ||
+        if (nextGeneration.isNullOrBlank() || nextGeneration.length > 64 ||
             !nextGeneration.matches(Regex("[A-Za-z0-9_-]+"))) {
             send(callback, TransportIpc.ERROR) {
                 putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
@@ -195,11 +366,9 @@ class TransportExecutorService : Service() {
             return
         }
         if (callback == null) {
-            requestSelfTermination("PARENT_CALLBACK_MISSING", null, TransportIpc.STOP_ACCEPTED)
+            requestRetirement("PARENT_CALLBACK_MISSING", null, TransportIpc.STOP_ACCEPTED, 300L)
             return
         }
-        // Event delivery and parent lifetime are separate Binder capabilities.
-        // The callback may be replaced independently; only this token owns us.
         val token = data.getBinder(TransportIpc.KEY_PARENT_TOKEN)
         if (token == null) {
             send(callback, TransportIpc.ERROR) {
@@ -207,11 +376,9 @@ class TransportExecutorService : Service() {
             }
             return
         }
-
         val accepted = synchronized(lifecycleLock) {
-            if (retirementRequested.get() || generationId != null || parentToken != null) {
-                false
-            } else {
+            if (retirementRequested.get() || generationId != null || parentToken != null) false
+            else {
                 generationId = nextGeneration
                 parentToken = token
                 parentCallback = callback
@@ -219,30 +386,145 @@ class TransportExecutorService : Service() {
             }
         }
         if (!accepted) {
-            send(message.replyTo, TransportIpc.ERROR) {
+            send(callback, TransportIpc.ERROR) {
                 putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BUSY)
             }
             return
         }
-
         try {
             token.linkToDeath(parentDeathRecipient, 0)
         } catch (_: RemoteException) {
-            requestSelfTermination("PARENT_ALREADY_DEAD", message.replyTo, TransportIpc.PARENT_DIED)
+            requestRetirement("PARENT_ALREADY_DEAD", callback, TransportIpc.PARENT_DIED, 300L)
             return
         }
-
+        DiagnosticEvents.setForwarder { code, generation, severity, fields ->
+            val keys = ArrayList(fields.map { it.key.name })
+            val values = ArrayList(fields.map { it.wireValue() })
+            send(parentCallback, TransportIpc.EVENT) {
+                putString(TransportIpc.KEY_EVENT_CODE, code.name)
+                putString(TransportIpc.KEY_EVENT_SEVERITY, severity.name)
+                putStringArrayList(TransportIpc.KEY_EVENT_KEYS, keys)
+                putStringArrayList(TransportIpc.KEY_EVENT_VALUES, values)
+                generation?.let { putLong(TransportIpc.KEY_SNAPSHOT_ID, it) }
+            }
+        }
         if (!retirementRequested.get()) {
-            send(message.replyTo, TransportIpc.PARENT_ATTACHED) {
+            send(callback, TransportIpc.PARENT_ATTACHED) {
                 putString(TransportIpc.KEY_GENERATION_ID, nextGeneration)
             }
         }
     }
 
-    /**
-     * Debug-only fault injection. The blocked worker is intentionally never
-     * released; STOP must still be handled by IPC and the independent watchdog.
-     */
+    private fun startAttempt(message: Message) {
+        val data = message.data ?: Bundle()
+        if (!matchesGeneration(data)) {
+            send(message.replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
+            }
+            return
+        }
+        if (parentCallback == null || !attemptStarted.compareAndSet(false, true)) {
+            send(message.replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BUSY)
+            }
+            return
+        }
+        val config = try {
+            DirectBootTunnelProfile.Config(
+                host = data.getString(TransportIpc.KEY_HOST) ?: error("host"),
+                sshPort = data.getInt(TransportIpc.KEY_SSH_PORT),
+                username = data.getString(TransportIpc.KEY_USERNAME) ?: error("username"),
+                remotePort = data.getInt(TransportIpc.KEY_REMOTE_PORT),
+                verifiedHostKey = data.getByteArray(TransportIpc.KEY_HOST_KEY)?.copyOf()
+                    ?: error("host key")
+            ).also(DirectBootTunnelProfile::validateConfig)
+        } catch (_: Exception) {
+            send(parentCallback, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_PROFILE)
+            }
+            requestRetirement("BAD_PROFILE", parentCallback, TransportIpc.STOP_ACCEPTED, 300L)
+            return
+        }
+        val localPort = data.getInt(TransportIpc.KEY_LOCAL_PORT, Aap2Ports.LOCAL_SOCKS5)
+        if (localPort !in 1024..65535) {
+            send(parentCallback, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_PROFILE)
+            }
+            requestRetirement("BAD_LOCAL_PORT", parentCallback, TransportIpc.STOP_ACCEPTED, 300L)
+            return
+        }
+        val manager = KeystoreSshTunnelManager(
+            applicationContext, config, localPort, singleAttempt = true, shouldRun = { true }
+        )
+        manager.onHealthy = { send(parentCallback, TransportIpc.FORWARD_READY) }
+        manager.onAttemptFailed = { action, phase, loadingIdentity ->
+            send(parentCallback, TransportIpc.FAILED) {
+                putString(TransportIpc.KEY_RETRY_ACTION, action.name)
+                putString(TransportIpc.KEY_PHASE, phase.name)
+                putBoolean(TransportIpc.KEY_LOADING_IDENTITY, loadingIdentity)
+            }
+        }
+        manager.onCleanupStuck = {
+            send(parentCallback, TransportIpc.RETIRING) {
+                putString(TransportIpc.KEY_REASON, "CLEANUP_STUCK")
+            }
+            requestRetirement("CLEANUP_STUCK", parentCallback, TransportIpc.RETIRING, 300L)
+        }
+        tunnelManager = manager
+        if (retirementRequested.get()) {
+            finishAfter(manager.destroy(), manager)
+            return
+        }
+        startHeartbeat(manager)
+        val job = manager.start()
+        tunnelJob = job
+        if (job == null) {
+            requestRetirement("ATTEMPT_NOT_STARTED", parentCallback,
+                TransportIpc.STOP_ACCEPTED, 300L)
+            return
+        }
+        job.invokeOnCompletion {
+            if (!retirementRequested.get()) {
+                requestRetirement("ATTEMPT_FINISHED", parentCallback,
+                    TransportIpc.FINAL_SNAPSHOT, 300L)
+            } else finishAfter(job, manager)
+        }
+    }
+
+    private fun startHeartbeat(manager: KeystoreSshTunnelManager) {
+        heartbeatThread = Thread({
+            while (!retirementRequested.get()) {
+                send(parentCallback, TransportIpc.HEALTH) {
+                    TransportIpc.putSnapshot(
+                        this, manager.snapshot(), manager.isSessionConnected(),
+                        BoundedDnsResolver.user.snapshot(), BoundedDnsResolver.ssh.snapshot()
+                    )
+                }
+                try {
+                    Thread.sleep(5_000L)
+                } catch (_: InterruptedException) {
+                    if (retirementRequested.get()) return@Thread
+                }
+            }
+        }, "AAP2-transport-health").apply { isDaemon = true; start() }
+    }
+
+    private fun finishAfter(job: Job?, manager: KeystoreSshTunnelManager) {
+        if (!finishStarted.compareAndSet(false, true)) return
+        val complete = {
+            heartbeatThread?.interrupt()
+            DiagnosticEvents.setForwarder(null)
+            send(parentCallback, TransportIpc.FINAL_SNAPSHOT) {
+                TransportIpc.putSnapshot(
+                    this, manager.snapshot(), manager.isSessionConnected(),
+                    BoundedDnsResolver.user.snapshot(), BoundedDnsResolver.ssh.snapshot()
+                )
+            }
+            workerFinished.countDown()
+        }
+        if (job == null) complete() else job.invokeOnCompletion { complete() }
+    }
+
     private fun blockTestWorker(replyTo: Messenger?) {
         if (replyTo == null) return
         val debugBuild = applicationInfo.flags and
@@ -253,9 +535,7 @@ class TransportExecutorService : Service() {
             }
             return
         }
-        Thread({
-            CountDownLatch(1).await()
-        }, "AAP2-transport-test-blocked-worker").apply {
+        Thread({ CountDownLatch(1).await() }, "AAP2-transport-test-blocked-worker").apply {
             isDaemon = true
             start()
         }
@@ -263,9 +543,6 @@ class TransportExecutorService : Service() {
     }
 
     private fun checkExistingIdentity(message: Message) {
-        // Android recycles the inbound Message as soon as handleMessage returns.
-        // Capture its callback before starting asynchronous work; never read
-        // message.replyTo (or other Message fields) from the worker thread.
         val replyTo = message.replyTo
         if (!matchesGeneration(message.data ?: Bundle())) {
             send(replyTo, TransportIpc.ERROR) {
@@ -280,32 +557,24 @@ class TransportExecutorService : Service() {
             }
             return
         }
-
-        // Keystore provider calls can block. Never run them on the IPC
-        // HandlerThread: STOP and parent-death handling must stay responsive.
         val requestedGeneration = generationId
         send(replyTo, TransportIpc.IDENTITY_CHECK_STARTED) {
             putString(TransportIpc.KEY_GENERATION_ID, requestedGeneration)
         }
         Thread({
-            // Read-only: never create or replace an Android Keystore identity here.
             val checkStartedMs = SystemClock.elapsedRealtime()
             val identityResult = try {
                 val identity = AndroidKeystoreIdentity.getExisting(this)
                 val publicBlob = identity.getPublicKeyBlob()
                 val digest = MessageDigest.getInstance("SHA-256").digest(publicBlob)
                     .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
-                // Exercise the private-key operation in this process, not just
-                // retrieval of the AndroidKeyStore key handle.
                 val signature = identity.getSignature(
-                    "aap2-transport-process-check".toByteArray(Charsets.US_ASCII)
-                )
+                    "aap2-transport-process-check".toByteArray(Charsets.US_ASCII))
                 check(signature.isNotEmpty())
                 digest to signature.size
             } catch (_: Exception) {
                 null
             }
-
             if (requestedGeneration == generationId && !retirementRequested.get()) {
                 send(replyTo, TransportIpc.IDENTITY_RESULT) {
                     putString(TransportIpc.KEY_RESULT,
@@ -319,10 +588,7 @@ class TransportExecutorService : Service() {
                     }
                 }
             }
-        }, "AAP2-transport-keystore-check").apply {
-            isDaemon = true
-            start()
-        }
+        }, "AAP2-transport-keystore-check").apply { isDaemon = true; start() }
     }
 
     private fun matchesGeneration(data: Bundle): Boolean {
@@ -337,37 +603,43 @@ class TransportExecutorService : Service() {
         val reply = Message.obtain(null, what).apply {
             data = Bundle().apply {
                 putInt(TransportIpc.KEY_VERSION, TransportIpc.VERSION)
+                generationId?.let { putString(TransportIpc.KEY_GENERATION_ID, it) }
                 fill()
             }
         }
-        try {
-            target.send(reply)
-        } catch (_: RemoteException) {
-            // Parent death is handled independently through the death token.
+        try { target.send(reply) } catch (_: RemoteException) {
+            // Parent death is handled independently through the lifetime token.
         }
     }
 
-    private fun requestSelfTermination(
+    private fun requestRetirement(
         reason: String,
         replyTo: Messenger?,
-        replyWhat: Int
+        replyWhat: Int,
+        graceMs: Long
     ) {
         if (!retirementRequested.compareAndSet(false, true)) return
-        // The watchdog already exists, so retirement does not depend on
-        // allocating or scheduling another thread after resources are stuck.
-        terminationDeadlineElapsedMs.set(SystemClock.elapsedRealtime() + 300)
+        val manager = tunnelManager
+        terminationDeadlineElapsedMs.set(SystemClock.elapsedRealtime() + graceMs)
         terminationSignal.countDown()
         send(replyTo ?: parentCallback, replyWhat) {
             putString(TransportIpc.KEY_REASON, reason)
             generationId?.let { putString(TransportIpc.KEY_GENERATION_ID, it) }
         }
+        if (manager == null) {
+            DiagnosticEvents.setForwarder(null)
+            send(parentCallback, TransportIpc.FINAL_SNAPSHOT) {
+                TransportIpc.putSnapshot(this, null, false,
+                    BoundedDnsResolver.user.snapshot(), BoundedDnsResolver.ssh.snapshot())
+            }
+            workerFinished.countDown()
+        } else finishAfter(manager.destroy(), manager)
     }
 
     override fun onDestroy() {
-        // A bound-only service may be destroyed immediately after onUnbind.
-        // Keep the prestarted watchdog alive until it kills this process.
         if (!retirementRequested.get()) {
-            requestSelfTermination("SERVICE_DESTROYED", parentCallback, TransportIpc.STOP_ACCEPTED)
+            requestRetirement("SERVICE_DESTROYED", parentCallback,
+                TransportIpc.STOP_ACCEPTED, 15_000L)
         }
         parentToken?.let { token ->
             runCatching { token.unlinkToDeath(parentDeathRecipient, 0) }
