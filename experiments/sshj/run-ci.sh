@@ -17,14 +17,14 @@ user=$(id -un)
 # Refuse rather than interfere with a pre-existing service.
 python3 - <<'PY'
 import socket
-for port in (21122, 21123, 21124):
+for port in (21122, 21123, 21124, 21125, 21126, 21127, 21128):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", port))
 PY
 ssh-keygen -q -t ecdsa -b 256 -N '' -f "$tmp/host"
 ssh-keygen -q -t ecdsa -b 256 -m PEM -N '' -f "$tmp/client"
 printf '[127.0.0.1]:21122 %s\n' "$(cat "$tmp/host.pub")" > "$tmp/known_hosts"
-printf 'restrict,port-forwarding,permitlisten="127.0.0.1:21123",permitlisten="127.0.0.1:21124" %s\n' \
+printf 'restrict,port-forwarding,permitlisten="127.0.0.1:21123",permitlisten="127.0.0.1:21124",permitlisten="127.0.0.1:21125",permitlisten="127.0.0.1:21126",permitlisten="127.0.0.1:21127",permitlisten="127.0.0.1:21128" %s\n' \
   "$(cat "$tmp/client.pub")" > "$tmp/authorized_keys"
 chmod 600 "$tmp/authorized_keys"
 cat > "$tmp/sshd_config" <<EOF
@@ -41,7 +41,7 @@ KbdInteractiveAuthentication no
 AuthenticationMethods publickey
 UsePAM yes
 AllowTcpForwarding remote
-PermitListen 127.0.0.1:21123 127.0.0.1:21124
+PermitListen 127.0.0.1:21123 127.0.0.1:21124 127.0.0.1:21125 127.0.0.1:21126 127.0.0.1:21127 127.0.0.1:21128
 PermitOpen none
 GatewayPorts no
 AllowAgentForwarding no
@@ -127,8 +127,9 @@ fi
 # Repeat healthy rekey under sustained payload traffic, independently
 # of the packet-drop fixture. Any failure remains a failed gate.
 for cycle in 1 2 3; do
+  port=$((21124 + cycle))
   if timeout 90s java -cp "$cp" net.isaeff.aap2.experiment.BlackholeRekeyComparison \
-      "$user" 21122 21124 "$tmp" healthy; then
+      "$user" 21122 "$port" "$tmp" healthy; then
     echo "QUALIFICATION_REKEY_STRESS cycle=$cycle status=passed"
   else
     echo "QUALIFICATION_REKEY_STRESS cycle=$cycle status=failed"
@@ -136,7 +137,7 @@ for cycle in 1 2 3; do
   fi
 done
 # Last test: the temporary packet-drop rules are removed by its EXIT trap.
-if bash run-blackhole.sh "$cp" "$user" "$tmp"; then
+if bash run-blackhole.sh "$cp" "$user" "$tmp" 21128; then
   echo "QUALIFICATION_BLACKHOLE status=passed"
 else
   echo "QUALIFICATION_BLACKHOLE status=failed"
