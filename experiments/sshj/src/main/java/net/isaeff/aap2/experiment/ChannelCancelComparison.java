@@ -232,8 +232,8 @@ public final class ChannelCancelComparison {
                         System.out.println("SINGLE_CANCEL_ESCALATION old_tasks=exited old_channels=0 sibling=closed stopped_peer_not_released=true");
                         escalationVerified = true;
                     } else {
-                    // Preserve the failed gate, but test if a healthy
-                    // sibling still responds while the close is pending.
+                    // Diagnostic only: test whether a healthy sibling still responds
+                    // while close is pending.
                     try {
                         probe(sibling, 31);
                         System.out.println("SINGLE_CANCEL_PENDING sibling=verified");
@@ -270,7 +270,6 @@ public final class ChannelCancelComparison {
             while (true) {
                 boolean live = false;
                 for (Thread t : fixture.workers) live |= t.isAlive();
-                for (Thread t : fixture.openers) live |= t.isAlive();
                 boolean registered = false;
                 for (Integer id : fixture.ids) registered |= ssh.getConnection().get(id) != null;
                 if (!live && !registered) break;
@@ -279,6 +278,14 @@ public final class ChannelCancelComparison {
             }
             check(fixture.failures.get() == 0, "worker failures");
             ssh.close();
+            Set<Thread> readers = new HashSet<>(library);
+            readers.addAll(fixture.openers);
+            long readerDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            for (Thread reader : readers) {
+                long left = readerDeadline - System.nanoTime();
+                if (left > 0) reader.join(Math.max(1, TimeUnit.NANOSECONDS.toMillis(left)));
+                check(!reader.isAlive(), "SSHJ reader survived normal close: " + reader.getName());
+            }
         } finally {
             fixture.aborted.set(true);
             fixture.cancelled.set(true);
