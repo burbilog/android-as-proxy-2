@@ -293,6 +293,7 @@ internal class TransportProcessSupervisor(
             val unbound = AtomicBoolean(false)
             var childMessenger: Messenger? = null
             var childBinder: IBinder? = null
+            var attached = false
             var startSent = false
             var stopSent = false
             var waitingForDeath = false
@@ -308,6 +309,7 @@ internal class TransportProcessSupervisor(
             var remoteRetired = false
             var ready = false
             var recoveryStuckReported = false
+            var bindRecoveryStuckReported = false
 
             val callback = Messenger(Handler(Looper.getMainLooper()) { message ->
                 events.trySend(ChildEvent.Message(message.what, Bundle(message.data ?: Bundle())))
@@ -445,18 +447,14 @@ internal class TransportProcessSupervisor(
                 while (true) {
                     val now = SystemClock.elapsedRealtime()
                     val requestedStop = stopReason.get()
-                    if (requestedStop != null && !stopSent) {
+                    if (requestedStop != null && !stopSent && attached) {
                         stopSent = true
-                        if (!waitingForDeath) {
-                            waitingForDeath = true
-                            deathStartedMs = now
-                        }
-                        // Send STOP before unbinding. onUnbind is a fallback,
-                        // not the primary retirement request.
-                        if (childMessenger != null) {
-                            sendToChild(TransportIpc.STOP) {
-                                putString(TransportIpc.KEY_REASON, requestedStop.name)
-                            }
+                        waitingForDeath = true
+                        deathStartedMs = now
+                        // Attach first even when STOP races with bind. The child
+                        // accepts STOP only for the generation owned by this parent.
+                        sendToChild(TransportIpc.STOP) {
+                            putString(TransportIpc.KEY_REASON, requestedStop.name)
                         }
                         unbindOnce()
                     }
@@ -466,6 +464,18 @@ internal class TransportProcessSupervisor(
                     }
                     if (!waitingForDeath && startSent && now - lastHeartbeatMs > 20_000L) {
                         requestStop(StopReason.HEALTH_TIMEOUT)
+                    }
+
+                    if (requestedStop != null && !attached &&
+                        !bindRecoveryStuckReported && now - bindDeadlineMs >= 25_000L) {
+                        bindRecoveryStuckReported = true
+                        ConnectionStateHolder.setState(ConnectionState.RETRYING)
+                        onProblem?.invoke(ConnectionIssueStore.Reason.CLEANUP_STUCK)
+                        DiagnosticEvents.event(DiagnosticEvents.Code.GENERATION_SHUTDOWN_TIMEOUT,
+                            generation, DiagnosticEvents.Severity.ERROR)
+                        // Do not unbind and guess: a bind accepted by Android may
+                        // still be creating the child. Keep the gate until death
+                        // can be observed through Binder.
                     }
 
                     if (waitingForDeath) {
@@ -521,7 +531,7 @@ internal class TransportProcessSupervisor(
                         }
                         is AttemptInput.Event -> when (val event = input.event) {
                             is ChildEvent.Connected -> {
-                                if (waitingForDeath || unbound.get() || stopReason.get() != null) {
+                                if (waitingForDeath || unbound.get()) {
                                     unbindOnce()
                                     quietUntilMs = 0L
                                 } else if (childBinder == null) {
@@ -554,6 +564,7 @@ internal class TransportProcessSupervisor(
                                 val data = event.data
                                 when (event.what) {
                                     TransportIpc.PARENT_ATTACHED -> {
+                                        attached = true
                                         if (stopReason.get() == null && !startSent) {
                                             startSent = sendToChild(TransportIpc.START) {
                                                 putString(TransportIpc.KEY_HOST, profile.host)
