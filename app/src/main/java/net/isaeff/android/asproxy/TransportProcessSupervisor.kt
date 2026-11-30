@@ -145,7 +145,11 @@ internal class TransportProcessSupervisor(
                 networkAvailable.tryReceive()
                 val number = generationSequence.incrementAndGet()
                 val attempt = ChildAttempt(number, UUID.randomUUID().toString()) {
+                    // A READY generation ends the previous outage. If this
+                    // transport later fails, recovery must start at the base
+                    // delay rather than inherit backoff from earlier attempts.
                     retrySequence.reset()
+                    retryMs = 5_000L
                     ConnectionStateHolder.setState(ConnectionState.CONNECTED)
                     onHealthy?.invoke()
                 }
