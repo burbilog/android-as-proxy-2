@@ -451,6 +451,7 @@ class TransportProcessBoundaryTest {
             await(events, TransportParentTokenTestIpc.KILL_ACK)
             assertTrue("Parent lifetime-token process did not die",
                 parent.death.await(5, TimeUnit.SECONDS))
+            await(events, TransportIpc.PARENT_DIED)
             assertTrue(
                 "Event callback must remain alive when only the lifetime-token process dies",
                 testObserver.binder.isBinderAlive
