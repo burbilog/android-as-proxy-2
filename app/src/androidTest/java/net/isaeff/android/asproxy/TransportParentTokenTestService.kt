@@ -2,6 +2,7 @@ package net.isaeff.android.asproxy
 
 import android.app.Service
 import android.content.Intent
+import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -23,6 +24,7 @@ internal object TransportParentTokenTestIpc {
 /** This service lives in the instrumentation APK, not in the production app manifest. */
 class TransportParentTokenTestService : Service() {
     private val stopping = AtomicBoolean(false)
+    private val lifetimeToken = Binder()
     private lateinit var thread: HandlerThread
     private lateinit var messenger: Messenger
     private var observer: Messenger? = null
@@ -34,7 +36,13 @@ class TransportParentTokenTestService : Service() {
             when (message.what) {
                 TransportParentTokenTestIpc.REGISTER_OBSERVER -> {
                     observer = message.replyTo
-                    send(message.replyTo, TransportParentTokenTestIpc.OBSERVER_REGISTERED)
+                    send(
+                        message.replyTo,
+                        TransportParentTokenTestIpc.OBSERVER_REGISTERED,
+                        Bundle().apply {
+                            putBinder(TransportIpc.KEY_PARENT_TOKEN, lifetimeToken)
+                        }
+                    )
                 }
                 TransportIpc.PARENT_ATTACHED -> {
                     send(observer, message.what, Bundle(message.data))
