@@ -24,6 +24,7 @@ internal object TransportIpc {
     const val ATTACH_PARENT = 2
     const val CHECK_EXISTING_IDENTITY = 3
     const val STOP = 4
+    const val TEST_BLOCK_WORKER = 5
 
     const val INFO = 101
     const val PARENT_ATTACHED = 102
@@ -31,6 +32,7 @@ internal object TransportIpc {
     const val STOP_ACCEPTED = 104 // Request accepted; Binder death, not this message, confirms exit.
     const val PARENT_DIED = 105
     const val IDENTITY_CHECK_STARTED = 106
+    const val TEST_WORKER_BLOCKED = 107
     const val ERROR = 199
 
     const val KEY_VERSION = "version"
@@ -44,6 +46,7 @@ internal object TransportIpc {
     const val KEY_ERROR_CODE = "error_code"
     const val KEY_DURATION_MS = "duration_ms"
     const val KEY_PARENT_TOKEN = "parent_token"
+    const val KEY_SIGNATURE_SIZE = "signature_size"
 
     const val RESULT_OK = "OK"
     const val RESULT_KEYSTORE_UNAVAILABLE = "KEYSTORE_UNAVAILABLE"
@@ -146,6 +149,7 @@ class TransportExecutorService : Service() {
             TransportIpc.IDENTIFY -> identify(message.replyTo)
             TransportIpc.ATTACH_PARENT -> attachParent(message)
             TransportIpc.CHECK_EXISTING_IDENTITY -> checkExistingIdentity(message)
+            TransportIpc.TEST_BLOCK_WORKER -> blockTestWorker(message.replyTo)
             TransportIpc.STOP -> {
                 if (!matchesGeneration(data)) {
                     send(message.replyTo, TransportIpc.ERROR) {
@@ -227,6 +231,27 @@ class TransportExecutorService : Service() {
         }
     }
 
+    /**
+     * Debug-only fault injection. The blocked worker is intentionally never
+     * released; STOP must still be handled by IPC and the independent watchdog.
+     */
+    private fun blockTestWorker(replyTo: Messenger?) {
+        if (replyTo == null) return
+        if (!BuildConfig.DEBUG) {
+            send(replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, "TEST_ONLY_DISABLED")
+            }
+            return
+        }
+        Thread({
+            CountDownLatch(1).await()
+        }, "AAP2-transport-test-blocked-worker").apply {
+            isDaemon = true
+            start()
+        }
+        send(replyTo, TransportIpc.TEST_WORKER_BLOCKED)
+    }
+
     private fun checkExistingIdentity(message: Message) {
         // Android recycles the inbound Message as soon as handleMessage returns.
         // Capture its callback before starting asynchronous work; never read
@@ -255,10 +280,18 @@ class TransportExecutorService : Service() {
         Thread({
             // Read-only: never create or replace an Android Keystore identity here.
             val checkStartedMs = SystemClock.elapsedRealtime()
-            val digest = try {
-                val publicBlob = AndroidKeystoreIdentity.getExisting(this).getPublicKeyBlob()
-                MessageDigest.getInstance("SHA-256").digest(publicBlob)
+            val identityResult = try {
+                val identity = AndroidKeystoreIdentity.getExisting(this)
+                val publicBlob = identity.getPublicKeyBlob()
+                val digest = MessageDigest.getInstance("SHA-256").digest(publicBlob)
                     .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+                // Exercise the private-key operation in this process, not just
+                // retrieval of the AndroidKeyStore key handle.
+                val signature = identity.getSignature(
+                    "aap2-transport-process-check".toByteArray(Charsets.US_ASCII)
+                )
+                check(signature.isNotEmpty())
+                digest to signature.size
             } catch (_: Exception) {
                 null
             }
@@ -266,11 +299,14 @@ class TransportExecutorService : Service() {
             if (requestedGeneration == generationId && !retirementRequested.get()) {
                 send(replyTo, TransportIpc.IDENTITY_RESULT) {
                     putString(TransportIpc.KEY_RESULT,
-                        if (digest == null) TransportIpc.RESULT_KEYSTORE_UNAVAILABLE
+                        if (identityResult == null) TransportIpc.RESULT_KEYSTORE_UNAVAILABLE
                         else TransportIpc.RESULT_OK)
                     putLong(TransportIpc.KEY_DURATION_MS,
                         SystemClock.elapsedRealtime() - checkStartedMs)
-                    if (digest != null) putString(TransportIpc.KEY_PUBLIC_KEY_SHA256, digest)
+                    if (identityResult != null) {
+                        putString(TransportIpc.KEY_PUBLIC_KEY_SHA256, identityResult.first)
+                        putInt(TransportIpc.KEY_SIGNATURE_SIZE, identityResult.second)
+                    }
                 }
             }
         }, "AAP2-transport-keystore-check").apply {
