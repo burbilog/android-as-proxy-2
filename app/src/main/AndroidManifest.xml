@@ -28,7 +28,7 @@
             android:directBootAware="true"
             android:enabled="true"
             android:exported="false"
-            android:process=":transport"
+            android:process="net.isaeff.android.asproxy2.transport"
             android:stopWithTask="false" />
 
         <service
