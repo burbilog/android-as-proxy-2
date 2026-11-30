@@ -25,7 +25,7 @@ class OwnedSshSocketTest {
     }
 
     @Test fun inputProgressAgeTracksSuccessfulInboundReadsOnly() {
-        val now = AtomicLong(100L)
+        val now = AtomicLong(100_000_000L)
         val factory = OwnedSshSocket(resolver(), nowNs = { now.get() })
         val socket = object : Socket() {
             private val input = java.io.ByteArrayInputStream(byteArrayOf(1, 2, 3))
@@ -37,16 +37,16 @@ class OwnedSshSocketTest {
         assertEquals(1, input.read())
         assertEquals(0L, factory.inputProgressAgeMs)
 
-        now.set(150L)
+        now.set(150_000_000L)
         val buffer = ByteArray(1)
         assertEquals(1, input.read(buffer, 0, 1))
         assertEquals(0L, factory.inputProgressAgeMs)
 
-        now.set(200L)
+        now.set(200_000_000L)
         assertEquals(1, input.read())
         assertEquals(0L, factory.inputProgressAgeMs)
 
-        now.set(250L)
+        now.set(250_000_000L)
         assertEquals(-1, input.read())
         assertEquals(50L, factory.inputProgressAgeMs)
     }
