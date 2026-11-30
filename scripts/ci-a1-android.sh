@@ -323,6 +323,9 @@ run_test androidRebindsAfterChildDeathAndParentMustUnbindTheNewInstance "$TRANSP
 run_test repeatedBindUnbindCyclesReleaseEveryChildProcess "$TRANSPORT_TEST"
 run_test blockedWorkerDoesNotPreventStopAndEmergencyWatchdog "$TRANSPORT_TEST"
 run_test childSelfTerminatesWhenItsParentLifetimeTokenDies "$TRANSPORT_TEST"
+# Emit process metrics from instrumentation; log text is diagnostic only and
+# is never used by CI as a state oracle.
+adb logcat -d -s AAP2-TRANSPORT-P0
 
 cp app/build/outputs/apk/github/debug/app-github-debug.apk /tmp/aap2-a1-v20000.apk
 AAP2_VERSION_CODE=20001 AAP2_VERSION_NAME=2.0.1-ci-upgrade \
