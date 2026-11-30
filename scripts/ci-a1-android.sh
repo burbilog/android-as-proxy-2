@@ -321,7 +321,7 @@ run_test childIsSeparateSameUidProcessAndCanReadExistingKeystoreIdentity "$TRANS
 run_test childRejectsStaleGenerationAndSecondParentAttachment "$TRANSPORT_TEST"
 run_test androidRebindsAfterChildDeathAndParentMustUnbindTheNewInstance "$TRANSPORT_TEST"
 run_test childSelfTerminatesAfterItsLastBindingIsReleased "$TRANSPORT_TEST"
-run_test childSelfTerminatesWhenItsParentBinderDies "$TRANSPORT_TEST"
+run_test childSelfTerminatesWhenItsParentLifetimeTokenDies "$TRANSPORT_TEST"
 
 cp app/build/outputs/apk/github/debug/app-github-debug.apk /tmp/aap2-a1-v20000.apk
 AAP2_VERSION_CODE=20001 AAP2_VERSION_NAME=2.0.1-ci-upgrade \
