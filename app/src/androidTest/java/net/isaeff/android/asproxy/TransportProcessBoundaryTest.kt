@@ -290,6 +290,14 @@ class TransportProcessBoundaryTest {
     }
 
     @Test
+    fun childSelfTerminatesAfterItsLastBindingIsReleased() {
+        val child = bind(TransportExecutorService::class.java)
+        context.unbindService(child.connection)
+        assertTrue("Child process survived unbind/onDestroy",
+            child.death.await(10, TimeUnit.SECONDS))
+    }
+
+    @Test
     fun childSelfTerminatesWhenItsParentBinderDies() {
         val events = LinkedBlockingQueue<Event>()
         val parentCallback = callback(events)
