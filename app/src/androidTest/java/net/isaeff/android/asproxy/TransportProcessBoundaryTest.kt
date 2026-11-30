@@ -200,10 +200,23 @@ class TransportProcessBoundaryTest {
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
 
     @Test
-    fun measureActiveTransportChildWhileParentForegroundServiceRuns() {
-        assertTrue("Parent foreground supervisor must be connected",
-            DirectBootTunnelProfile.wantsConnection(context))
-        assertEquals(ConnectionState.CONNECTED, ConnectionStateHolder.connectionState.value)
+    fun measureActiveTransportChildWhileParentForegroundServiceRuns() = runBlocking<Unit> {
+        assertTrue("A1 requires an enrolled Direct Boot profile",
+            DirectBootTunnelProfile.hasProfile(context))
+        if (!DirectBootTunnelProfile.wantsConnection(context) ||
+            ConnectionStateHolder.connectionState.value != ConnectionState.CONNECTED) {
+            val intent = Intent(context, SocksForegroundService::class.java).apply {
+                action = SocksForegroundService.ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+            else context.startService(intent)
+        }
+        withTimeout(60_000) {
+            while (!DirectBootTunnelProfile.wantsConnection(context) ||
+                ConnectionStateHolder.connectionState.value != ConnectionState.CONNECTED) {
+                delay(250)
+            }
+        }
 
         val events = LinkedBlockingQueue<Event>()
         val parentCallback = callback(events)
