@@ -296,6 +296,13 @@ class TransportProcessBoundaryTest {
             child.messenger.send(badVersion)
             awaitError(events, TransportIpc.ERROR_BAD_VERSION)
 
+            // The callback alone is not an ownership token. Reject an
+            // attachment that omits the independent parent-lifetime Binder.
+            child.messenger.send(
+                command(TransportIpc.ATTACH_PARENT, parentCallback, firstGeneration)
+            )
+            awaitError(events, TransportIpc.ERROR_BAD_PARENT_TOKEN)
+
             child.messenger.send(
                 command(
                     TransportIpc.ATTACH_PARENT,
