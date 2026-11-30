@@ -250,10 +250,14 @@ class TransportExecutorService : Service() {
         // Created before any SSH/Keystore worker. It is independent of both
         // the IPC thread and the executor's potentially blocked cleanup.
         emergencyWatchdog = Thread({
-            try {
-                terminationSignal.await()
-            } catch (_: InterruptedException) {
-                // Continue to evaluate the monotonic deadline.
+            var signalled = false
+            while (!signalled) {
+                try {
+                    terminationSignal.await()
+                    signalled = true
+                } catch (_: InterruptedException) {
+                    // An interrupt before retirement must not disable the watchdog.
+                }
             }
             while (true) {
                 val deadline = terminationDeadlineElapsedMs.get()
@@ -278,7 +282,6 @@ class TransportExecutorService : Service() {
             handleMessage(message)
             true
         })
-        send(parentCallback, TransportIpc.BOUND)
     }
 
     override fun onBind(intent: Intent?): IBinder = messenger.binder
