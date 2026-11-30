@@ -227,11 +227,13 @@ class TransportExecutorService : Service() {
         val requestedGeneration = generationId
         Thread({
             // Read-only: never create or replace an Android Keystore identity here.
-            val digest = runCatching {
+            val digest = try {
                 val publicBlob = AndroidKeystoreIdentity.getExisting(this).getPublicKeyBlob()
                 MessageDigest.getInstance("SHA-256").digest(publicBlob)
                     .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
-            }.getOrNull()
+            } catch (_: Exception) {
+                null
+            }
 
             if (requestedGeneration == generationId && !retirementRequested.get()) {
                 send(message.replyTo, TransportIpc.IDENTITY_RESULT) {
