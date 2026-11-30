@@ -242,23 +242,33 @@ class TransportExecutorService : Service() {
         Thread({
             // Read-only: never create or replace an Android Keystore identity here.
             val checkStartedMs = SystemClock.elapsedRealtime()
+            Log.i("AAP2-TRANSPORT-P0", "KEYSTORE_CHECK_WORKER_STARTED")
             val digest = try {
-                val publicBlob = AndroidKeystoreIdentity.getExisting(this).getPublicKeyBlob()
+                Log.i("AAP2-TRANSPORT-P0", "KEYSTORE_GET_EXISTING_BEGIN")
+                val identity = AndroidKeystoreIdentity.getExisting(this)
+                Log.i("AAP2-TRANSPORT-P0", "KEYSTORE_GET_EXISTING_DONE")
+                val publicBlob = identity.getPublicKeyBlob()
+                Log.i("AAP2-TRANSPORT-P0", "KEYSTORE_PUBLIC_BLOB_DONE")
                 MessageDigest.getInstance("SHA-256").digest(publicBlob)
                     .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w("AAP2-TRANSPORT-P0",
+                    "KEYSTORE_CHECK_FAILED " + e.javaClass.simpleName)
                 null
             }
 
             if (requestedGeneration == generationId && !retirementRequested.get()) {
+                val result = if (digest == null) TransportIpc.RESULT_KEYSTORE_UNAVAILABLE
+                    else TransportIpc.RESULT_OK
+                Log.i("AAP2-TRANSPORT-P0", "KEYSTORE_RESULT_READY " + result)
                 send(message.replyTo, TransportIpc.IDENTITY_RESULT) {
-                    putString(TransportIpc.KEY_RESULT,
-                        if (digest == null) TransportIpc.RESULT_KEYSTORE_UNAVAILABLE
-                        else TransportIpc.RESULT_OK)
+                    putString(TransportIpc.KEY_RESULT, result)
                     putLong(TransportIpc.KEY_DURATION_MS,
                         SystemClock.elapsedRealtime() - checkStartedMs)
                     if (digest != null) putString(TransportIpc.KEY_PUBLIC_KEY_SHA256, digest)
                 }
+            } else {
+                Log.i("AAP2-TRANSPORT-P0", "KEYSTORE_RESULT_SUPPRESSED")
             }
         }, "AAP2-transport-keystore-check").apply {
             isDaemon = true
