@@ -13,7 +13,7 @@ import android.os.Process
 import android.os.RemoteException
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Test-APK process hosting a lifetime token that can die independently of the event callback. */
+/** Debug-only app process hosting a lifetime token that can die independently of the event callback. */
 object TransportParentTokenTestIpc {
     const val REGISTER_OBSERVER = 1
     const val OBSERVER_REGISTERED = 2
@@ -21,7 +21,7 @@ object TransportParentTokenTestIpc {
     const val KILL_ACK = 4
 }
 
-/** This service lives in the instrumentation APK, not in the production app manifest. */
+/** This service is declared only by the debug app manifest and is absent from release APKs. */
 class TransportParentTokenTestService : Service() {
     private val stopping = AtomicBoolean(false)
     private val lifetimeToken = Binder()
