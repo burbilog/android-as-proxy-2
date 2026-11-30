@@ -1377,8 +1377,14 @@ def socks_target_address(host):
             encoded = host.encode('idna')
         except UnicodeError:
             raise ValueError('invalid IDNA probe target host')
-        if not encoded or len(encoded) > 255:
-            raise ValueError('probe target hostname must encode to 1-255 bytes')
+        labels = encoded.rstrip(b'.').split(b'.')
+        if (not encoded or len(encoded) > 255 or not labels or
+                any(not label or len(label) > 63 or label.startswith(b'-') or
+                    label.endswith(b'-') or
+                    any(not (48 <= byte <= 57 or 65 <= byte <= 90 or
+                             97 <= byte <= 122 or byte == 45) for byte in label)
+                    for label in labels)):
+            raise ValueError('probe target must be a valid 1-255 byte DNS hostname')
         return b'\x03' + bytes((len(encoded),)) + encoded
     if isinstance(address, ipaddress.IPv4Address):
         return b'\x01' + address.packed
@@ -1483,7 +1489,7 @@ def socks_connect_probe(port, target_host, target_port, mode='echo', timeout=5.0
             banner = bytearray()
             while len(banner) < 255 and not banner.endswith(b'\n'):
                 banner.extend(read_exact(sock, 1))
-            if not banner.endswith(b'\n') or not banner.startswith(b'SSH-2.0-'):
+            if not banner.endswith(b'\r\n') or not banner.startswith(b'SSH-2.0-'):
                 return result('banner_invalid')
             return result('banner_ok')
     except socket.timeout:
