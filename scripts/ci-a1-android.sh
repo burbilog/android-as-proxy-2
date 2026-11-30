@@ -320,7 +320,8 @@ wait "$TEST_PID"
 run_test childIsSeparateSameUidProcessAndCanReadExistingKeystoreIdentity "$TRANSPORT_TEST"
 run_test childRejectsStaleGenerationAndSecondParentAttachment "$TRANSPORT_TEST"
 run_test androidRebindsAfterChildDeathAndParentMustUnbindTheNewInstance "$TRANSPORT_TEST"
-run_test childSelfTerminatesAfterItsLastBindingIsReleased "$TRANSPORT_TEST"
+run_test repeatedBindUnbindCyclesReleaseEveryChildProcess "$TRANSPORT_TEST"
+run_test blockedWorkerDoesNotPreventStopAndEmergencyWatchdog "$TRANSPORT_TEST"
 run_test childSelfTerminatesWhenItsParentLifetimeTokenDies "$TRANSPORT_TEST"
 
 cp app/build/outputs/apk/github/debug/app-github-debug.apk /tmp/aap2-a1-v20000.apk
