@@ -418,13 +418,13 @@ class TransportProcessBoundaryTest {
                     replyTo = testObserver
                 }
             )
-            await(events, TransportParentTokenTestIpc.OBSERVER_REGISTERED)
-
-            // This Messenger Binder is hosted by the parent test service
-            // process. It is both the child's callback and its death token.
-            val parentToken = requireNotNull(
+            val observerRegistered =
                 await(events, TransportParentTokenTestIpc.OBSERVER_REGISTERED)
-                    .data.getBinder(TransportIpc.KEY_PARENT_TOKEN)
+
+            // The event Messenger and lifetime Binder are separate objects,
+            // both hosted by the independently killable parent test process.
+            val parentToken = requireNotNull(
+                observerRegistered.data.getBinder(TransportIpc.KEY_PARENT_TOKEN)
             )
             val parentCallback = Messenger(parent.binder)
             child.messenger.send(
