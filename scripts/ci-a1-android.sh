@@ -48,6 +48,15 @@ run_test() {
     return 1
   }
 }
+# Android 13+ displays a runtime notification-permission dialog on first
+# MainScreen composition. Grant it in the disposable emulator so the system
+# dialog cannot obscure Compose semantics during navigation tests.
+SDK_LEVEL=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+if [ "$SDK_LEVEL" -ge 33 ]; then
+  adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
+  echo 'A1 CI: POST_NOTIFICATIONS pregranted for Compose UI tests'
+fi
+
 ABOUT_OUTPUT=$(timeout 150 adb shell am instrument -w \
   -e class "net.isaeff.android.asproxy.A1AboutUiTest#aboutIsReachableAndCloseReturnsToMainScreen" \
   "$RUNNER")
