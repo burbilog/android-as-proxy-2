@@ -285,11 +285,15 @@ class TransportExecutorService : Service() {
     }
 
     override fun onDestroy() {
+        // A bound-only service may be destroyed immediately after onUnbind.
+        // Keep the prestarted watchdog alive until it kills this process.
+        if (!retirementRequested.get()) {
+            requestSelfTermination("SERVICE_DESTROYED", parentCallback, TransportIpc.STOP_ACCEPTED)
+        }
         parentToken?.let { token ->
             runCatching { token.unlinkToDeath(parentDeathRecipient, 0) }
         }
         if (::ipcThread.isInitialized) ipcThread.quitSafely()
-        if (::emergencyWatchdog.isInitialized) emergencyWatchdog.interrupt()
         super.onDestroy()
     }
 }
