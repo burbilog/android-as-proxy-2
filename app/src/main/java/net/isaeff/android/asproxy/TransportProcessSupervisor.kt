@@ -307,6 +307,7 @@ internal class TransportProcessSupervisor(
             var remoteStarted = false
             var remoteRetired = false
             var ready = false
+            var recoveryStuckReported = false
 
             val callback = Messenger(Handler(Looper.getMainLooper()) { message ->
                 events.trySend(ChildEvent.Message(message.what, Bundle(message.data ?: Bundle())))
@@ -424,7 +425,7 @@ internal class TransportProcessSupervisor(
                     DiagnosticEvents.Severity.valueOf(severityName ?: "")
                 }.getOrDefault(DiagnosticEvents.Severity.INFO)
                 if (keyNames == null || values == null || keyNames.size != values.size ||
-                    keyNames.size > 48) return
+                    keyNames.size > 64) return
                 val fields = ArrayList<DiagnosticEvents.Field>(keyNames.size)
                 for (index in keyNames.indices) {
                     val field = DiagnosticEvents.Field.fromWire(keyNames[index], values[index])
@@ -483,8 +484,15 @@ internal class TransportProcessSupervisor(
                                 }
                             }
                         } else quietUntilMs = 0L
-                        if (now - deathStartedMs >= 20_000L) {
-                            return AttemptOutcome.RECOVERY_STUCK
+                        if (!recoveryStuckReported && now - deathStartedMs >= 25_000L) {
+                            recoveryStuckReported = true
+                            ConnectionStateHolder.setState(ConnectionState.RETRYING)
+                            onProblem?.invoke(ConnectionIssueStore.Reason.CLEANUP_STUCK)
+                            DiagnosticEvents.event(DiagnosticEvents.Code.GENERATION_SHUTDOWN_TIMEOUT,
+                                generation, DiagnosticEvents.Severity.ERROR)
+                            // Fail closed: retain this attempt and the process gate
+                            // until Binder death is actually observed. Never overlap
+                            // a replacement merely because a timeout elapsed.
                         }
                     }
 
