@@ -408,6 +408,35 @@ Preserve existing retry classifications:
 
 Exit gate: blackhole, stalled SSH setup, stuck JSch teardown and child crash cause a clean process replacement without blocking the parent or overlapping generations.
 
+#### Phase 3/4 preliminary emulator evidence (2026-11-30)
+
+At commit `8831029d5e4046c46679dec4da57c6855f5e7c1f`, all six CI workflows passed, including
+[A1 API 30/34](https://github.com/burbilog/android-as-proxy-2/actions/runs/46487823190)
+and [Android build/unit tests](https://github.com/burbilog/android-as-proxy-2/actions/runs/46487822530).
+This verifies the process split, real OpenSSH SOCKS payload, targeted server
+restart, package replacement, pre-unlock identity use, and isolated lifecycle
+tests. The seeded workload restored both 64-greeting and 64-relay capacity.
+
+| Emulator | Child PSS with parent FGS | Child importance | Blocked-worker STOP to death |
+| --- | ---: | ---: | ---: |
+| API 30 | 20,155 KiB | 125 | 305 ms |
+| API 34 | 37,629 KiB | 125 | 306 ms |
+
+These are single measurements taken with test instrumentation and a temporary
+additional Binder client; they are not an uncontaminated background importance
+measurement, a hard memory budget, or physical-device acceptance. The isolated
+blocked-worker test is not equivalent to a blocked JSch teardown on a live tunnel.
+
+The next A1 extension injects three child SIGKILLs and a bidirectional SSH
+blackhole into the live enrolled emulator, outside the app and without
+instrumentation, requiring the same parent PID, a different child PID, and
+verified SOCKS HTTP after recovery. The blackhole must retire the original child
+before the fault is removed. This is a test-only numeric PID signal using
+`run-as` on the disposable debug APK, not a production recovery mechanism.
+The existing 64-slot capacity checks run afterwards. Results remain pending
+until that new CI run completes; real JSch half-close and physical acceptance
+remain independent gates.
+
 ### Phase 5 — Regression, chaos and physical acceptance
 
 Automated tests:

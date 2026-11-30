@@ -130,7 +130,17 @@ python3 -m http.server 18887 --bind 127.0.0.1 \
   --directory /tmp/aap2-a1-http >/tmp/aap2-a1-http.log 2>&1 &
 HTTP_PID=$!
 
+# The disposable SSH listener is the only traffic affected by this rule.
+# Install at most once; remove even if a test assertion fails.
+BLACKHOLE_RULE=(-i lo -p tcp -m multiport --ports 22224 -m comment --comment aap2-a1-blackhole -j DROP)
+clear_blackhole() {
+  if sudo iptables -C INPUT "${BLACKHOLE_RULE[@]}" 2>/dev/null; then
+    sudo iptables -D INPUT "${BLACKHOLE_RULE[@]}"
+  fi
+}
+
 cleanup() {
+  clear_blackhole || true
   # Release either instrumentation process on earlier failure.
   adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-ui-verified-go; touch files/a1-ci-ui-release; touch files/a1-ci-release-test; touch files/a1-ci-release-upgrade-test; touch files/a1-ci-release-disconnect-test'" \
     >/dev/null 2>&1 || true
@@ -418,6 +428,108 @@ done
 [ "$SUCCESS" = 1 ] || { echo 'A1 targeted reconnect did not restore SOCKS5 payload' >&2; exit 1; }
 sudo aap2ctl probe "$ID" --timeout 5
 echo 'A1 PASS: targeted server SSH restart restored Android SOCKS5 greeting and payload without user action'
+
+# Exercise the actual production supervisor without an instrumentation runner
+# or Activity. Fault injection belongs only to this disposable CI host.
+# PID observations are test evidence, NOT a production process-control API.
+process_pid() {
+  timeout 5 adb shell pidof "$1" | tr -d '\r'
+}
+single_pid() {
+  [[ "$1" =~ ^[1-9][0-9]*$ ]]
+}
+payload_ok() {
+  local body
+  body=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null) || return 1
+  [ "$body" = "AAP2-A1-E2E-OK" ]
+}
+fault_evidence() {
+  adb shell ps -A | grep "$PKG" >&2 || true
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+}
+PARENT_PID=$(process_pid "$PKG")
+single_pid "$PARENT_PID"
+assert_parent_unchanged() {
+  local current
+  current=$(process_pid "$PKG") || return 1
+  [ "$current" = "$PARENT_PID" ] || {
+    echo "A1 supervisor process changed: expected $PARENT_PID got $current" >&2
+    return 1
+  }
+}
+await_replacement_payload() {
+  local old="$1" deadline=$((SECONDS + 120)) current
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    assert_parent_unchanged || return 1
+    current=$(process_pid "$PKG.transport" || true)
+    if single_pid "$current" && [ "$current" != "$old" ] && payload_ok &&
+       [ "$(process_pid "$PKG.transport" || true)" = "$current" ]; then
+      assert_parent_unchanged || return 1
+      echo "A1 recovered payload: parent=$PARENT_PID old_child=$old new_child=$current"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Kill precisely the enrolled application's current transport child.
+# run-as is permitted only for this CI debug APK; do not kill the package or
+# its parent, and never send a production command to induce this fault.
+for cycle in 1 2 3; do
+  OLD_CHILD=$(process_pid "$PKG.transport")
+  single_pid "$OLD_CHILD"
+  assert_parent_unchanged
+  payload_ok
+  adb shell -T "run-as $PKG sh -c 'test \"\$(pidof $PKG.transport)\" = \"$OLD_CHILD\" && kill -KILL $OLD_CHILD'"
+  STARTED=$SECONDS
+  if ! await_replacement_payload "$OLD_CHILD"; then
+    echo "A1 child crash recovery failed, cycle=$cycle" >&2
+    fault_evidence
+    exit 1
+  fi
+  echo "A1 PASS: live transport SIGKILL cycle=$cycle recovery_seconds=$((SECONDS - STARTED))"
+done
+
+# Drop both directions of the loopback SSH connection without a TCP RST.
+# Keep the fault active until the original child is gone, proving it retired
+# while the network was still blackholed, not just after connectivity returned.
+OLD_CHILD=$(process_pid "$PKG.transport")
+single_pid "$OLD_CHILD"
+payload_ok
+assert_parent_unchanged
+sudo iptables -I INPUT 1 "${BLACKHOLE_RULE[@]}"
+STARTED=$SECONDS
+DEADLINE=$((SECONDS + 100))
+RETIRED=0
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+  assert_parent_unchanged
+  CURRENT_CHILD=$(process_pid "$PKG.transport" || true)
+  if [ -z "$CURRENT_CHILD" ] ||
+     { single_pid "$CURRENT_CHILD" && [ "$CURRENT_CHILD" != "$OLD_CHILD" ]; }; then
+    RETIRED=1
+    break
+  fi
+  sleep 1
+done
+if [ "$RETIRED" != 1 ] || payload_ok; then
+  echo 'A1 blackhole did not retire the original child while SSH was blocked' >&2
+  fault_evidence
+  exit 1
+fi
+sudo iptables -C INPUT "${BLACKHOLE_RULE[@]}"
+echo "A1 blackhole original child retired in $((SECONDS - STARTED)) seconds"
+clear_blackhole
+STARTED=$SECONDS
+if ! await_replacement_payload "$OLD_CHILD"; then
+  echo 'A1 blackhole recovery failed after traffic was restored' >&2
+  fault_evidence
+  exit 1
+fi
+echo "A1 PASS: TCP blackhole recovery_seconds=$((SECONDS - STARTED))"
 # Controlled synthetic payload service; no public Internet dependency.
 python3 "$ROOT/scripts/rc3-chaos.py" serve > /tmp/aap2-rc3-target.jsonl 2>&1 &
 CHAOS_PID=$!

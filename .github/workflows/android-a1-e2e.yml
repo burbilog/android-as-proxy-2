@@ -57,7 +57,7 @@ jobs:
       - name: Install disposable CI SSH/PAM prerequisites
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq openssh-server openssh-client curl
+          sudo apt-get install -y -qq openssh-server openssh-client curl iptables
       - name: Enable KVM access for emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
