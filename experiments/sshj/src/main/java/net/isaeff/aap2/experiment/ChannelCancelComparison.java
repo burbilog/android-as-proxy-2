@@ -158,6 +158,7 @@ public final class ChannelCancelComparison {
         Fixture fixture = new Fixture();
         Thread closer = null;
         boolean escalationVerified = false;
+        boolean peerDrainRequired = false;
         Set<Thread> library = new HashSet<>();
         try {
             ssh.loadKnownHosts(new File(dir, "known_hosts"));
@@ -244,11 +245,11 @@ public final class ChannelCancelComparison {
                     stopped.close();
                     try {
                         close.get(5, TimeUnit.SECONDS);
+                        peerDrainRequired = true;
                         System.out.println("SINGLE_CANCEL_AFTER_PEER_CLOSE closer=returned");
                     } catch (Exception e) {
-                        System.out.println("SINGLE_CANCEL_AFTER_PEER_CLOSE closer=failed " + e);
+                        throw new AssertionError("channel close did not return after peer release", e);
                     }
-                    throw timeout;
                     }
                 }
                 if (!escalationVerified) {
@@ -262,7 +263,7 @@ public final class ChannelCancelComparison {
                     finish(fresh);
                 }
                 finish(sibling);
-                System.out.println("SINGLE_CANCEL_RESULT writer=exited channel=retired old_sibling=verified new_channel=verified transport=connected");
+                System.out.println("SINGLE_CANCEL_RESULT writer=exited channel=retired old_sibling=verified new_channel=verified transport=connected peer_drain_required=" + peerDrainRequired);
                 }
             }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
