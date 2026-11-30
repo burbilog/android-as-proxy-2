@@ -188,7 +188,7 @@ class TransportProcessBoundaryTest {
         val serviceInfo = context.packageManager.getServiceInfo(
             ComponentName(context, TransportExecutorService::class.java), 0
         )
-        assertEquals(context.packageName + ":transport", serviceInfo.processName)
+        assertEquals(context.packageName + ".transport", serviceInfo.processName)
         assertTrue("Transport service must be Direct-Boot-aware", serviceInfo.directBootAware)
         assertTrue("Transport service must not be exported", !serviceInfo.exported)
         assertEquals("Transport child must not be a foreground service", 0,
@@ -208,7 +208,7 @@ class TransportProcessBoundaryTest {
         try {
             child.messenger.send(command(TransportIpc.IDENTIFY, parentCallback))
             val info = await(events, TransportIpc.INFO).data
-            assertEquals(context.packageName + ":transport",
+            assertEquals(context.packageName + ".transport",
                 info.getString(TransportIpc.KEY_PROCESS_NAME))
             assertEquals(context.applicationInfo.uid, info.getInt(TransportIpc.KEY_UID))
             val childPid = info.getInt(TransportIpc.KEY_PID)
@@ -302,7 +302,7 @@ class TransportProcessBoundaryTest {
             // The stale STOP and second parent did not retire or adopt the child.
             child.messenger.send(command(TransportIpc.IDENTIFY, parentCallback))
             assertEquals(
-                context.packageName + ":transport",
+                context.packageName + ".transport",
                 await(events, TransportIpc.INFO).data
                     .getString(TransportIpc.KEY_PROCESS_NAME)
             )
