@@ -149,6 +149,7 @@ class TransportExecutorService : Service() {
             }
             return
         }
+        if (message.replyTo == null) return
 
         val accepted = synchronized(lifecycleLock) {
             if (retirementRequested.get() || generationId != null || parentToken != null) {
