@@ -7,6 +7,7 @@ import android.content.ServiceConnection
 import android.app.ActivityManager
 import android.app.Service
 import android.os.Binder
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -23,6 +24,9 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -190,6 +194,57 @@ class TransportProcessBoundaryTest {
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+
+    @Test
+    fun stopForegroundSupervisorBeforeStandaloneChildLifecycleTests() {
+        assertTrue("A1 requires an enrolled Direct Boot profile",
+            DirectBootTunnelProfile.hasProfile(context))
+        if (DirectBootTunnelProfile.wantsConnection(context) ||
+            ConnectionStateHolder.connectionState.value != ConnectionState.DISCONNECTED) {
+            context.startService(Intent(context, SocksForegroundService::class.java).apply {
+                action = SocksForegroundService.ACTION_STOP
+            })
+        }
+        val deadline = SystemClock.elapsedRealtime() + 30_000L
+        while (SystemClock.elapsedRealtime() < deadline &&
+            ConnectionStateHolder.connectionState.value != ConnectionState.DISCONNECTED) {
+            Thread.sleep(100)
+        }
+        assertEquals("Foreground supervisor did not finish child retirement",
+            ConnectionState.DISCONNECTED, ConnectionStateHolder.connectionState.value)
+        assertFalse("Standalone child tests require desired_running=false",
+            DirectBootTunnelProfile.wantsConnection(context))
+
+        val processName = context.packageName + ".transport"
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val processDeadline = SystemClock.elapsedRealtime() + 10_000L
+        while (SystemClock.elapsedRealtime() < processDeadline) {
+            val alive = activityManager.runningAppProcesses
+                ?.any { it.processName == processName } == true
+            if (!alive) break
+            Thread.sleep(100)
+        }
+        assertFalse("Transport process survived confirmed foreground-service STOP",
+            activityManager.runningAppProcesses?.any { it.processName == processName } == true)
+        Log.i("AAP2-TRANSPORT-P0", "FOREGROUND_SUPERVISOR_PAUSED_FOR_ISOLATED_TESTS")
+    }
+
+    @Test
+    fun resumeForegroundSupervisorAfterStandaloneChildLifecycleTests() = runBlocking<Unit> {
+        assertTrue("Enrolled profile must remain available", DirectBootTunnelProfile.hasProfile(context))
+        val intent = Intent(context, SocksForegroundService::class.java).apply {
+            action = SocksForegroundService.ACTION_START
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+        else context.startService(intent)
+        withTimeout(45_000) {
+            while (ConnectionStateHolder.connectionState.value != ConnectionState.CONNECTED)
+                delay(250)
+        }
+        assertTrue("Explicit restart did not restore desired_running",
+            DirectBootTunnelProfile.wantsConnection(context))
+        Log.i("AAP2-TRANSPORT-P0", "FOREGROUND_SUPERVISOR_RESUMED_AFTER_ISOLATED_TESTS")
+    }
 
     @Test
     fun childIsSeparateSameUidProcessAndCanReadExistingKeystoreIdentity() {
