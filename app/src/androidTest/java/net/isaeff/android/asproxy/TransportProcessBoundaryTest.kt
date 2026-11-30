@@ -111,6 +111,16 @@ class TransportProcessBoundaryTest {
         )
     }
 
+    private fun unbindAndAwaitReboundDeath(bound: Bound) {
+        runCatching { context.unbindService(bound.connection) }
+        if (bound.reconnected.count == 0L) {
+            assertTrue(
+                "Android recreated child process did not die after unbind",
+                bound.reconnectedDeath.await(10, TimeUnit.SECONDS)
+            )
+        }
+    }
+
     private fun command(
         what: Int,
         replyTo: Messenger,
@@ -241,7 +251,7 @@ class TransportProcessBoundaryTest {
             assertTrue("Child Binder did not die after self-termination",
                 child.death.await(10, TimeUnit.SECONDS))
         } finally {
-            runCatching { context.unbindService(child.connection) }
+            unbindAndAwaitReboundDeath(child)
         }
     }
 
@@ -403,7 +413,7 @@ class TransportProcessBoundaryTest {
                 child.death.await(10, TimeUnit.SECONDS))
         } finally {
             runCatching { context.unbindService(child.connection) }
-            runCatching { context.unbindService(parent.connection) }
+            unbindAndAwaitReboundDeath(parent)
         }
     }
 }
