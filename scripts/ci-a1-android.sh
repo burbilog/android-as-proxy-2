@@ -470,6 +470,8 @@ wait "$TEST_PID"
 echo 'A1 PASS: explicit Disconnect suppresses update auto-restart; explicit Connect resumes'
 
 # A real FBE cold reboot: test no user unlock and no adb reverse repair.
+# Clear old process logs so the child-process Direct Boot marker is unambiguous.
+adb logcat -c
 adb shell locksettings set-pin --user 0 2468
 adb reboot
 timeout 180 adb wait-for-device
@@ -482,6 +484,30 @@ done
 USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
 [ "$USER_STATE" = RUNNING_LOCKED ] ||
   { echo "User not locked before first unlock: $USER_STATE" >&2; exit 1; }
+
+# The debug receiver is declared in :transport, not the main process.
+# It signs with the existing key during LOCKED_BOOT_COMPLETED and never creates one.
+TRANSPORT_BOOT=0
+for i in $(seq 1 30); do
+  LOGS=$(adb logcat -d -s AAP2-TRANSPORT-P0)
+  if grep -q 'DIRECT_BOOT_KEYSTORE_FAILED' <<<"$LOGS"; then
+    echo 'Transport child cannot use the existing Keystore identity before unlock' >&2
+    echo "$LOGS" >&2
+    exit 1
+  fi
+  if grep -q 'DIRECT_BOOT_KEYSTORE_OK' <<<"$LOGS"; then
+    TRANSPORT_BOOT=1
+    break
+  fi
+  sleep 1
+done
+[ "$TRANSPORT_BOOT" = 1 ] || {
+  echo 'No transport-process Direct Boot Keystore result before unlock' >&2
+  adb logcat -d -s AAP2-TRANSPORT-P0 >&2
+  exit 1
+}
+echo 'A1 PASS: :transport process used the existing Keystore identity before first unlock'
+
 SUCCESS=0
 for i in $(seq 1 50); do
   USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
