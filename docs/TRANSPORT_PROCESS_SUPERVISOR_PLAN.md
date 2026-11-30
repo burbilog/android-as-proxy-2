@@ -315,6 +315,38 @@ Do not implement parent-side PID killing. If the self-watchdog cannot terminate 
 
 Exit gate: process lifecycle and self-termination are demonstrated on both target devices, and the additional memory/importance cost is acceptable.
 
+#### Phase 2 preliminary evidence — Android 11 CI emulator (2026-11-30)
+
+This is preliminary automated evidence, not the Phase 2 exit gate. It does not replace tests on the Zebra TC21 / Android 11 or Seuic Cruise2 / Android 14.
+
+Successful A1 run: GitHub Actions run 46458831108, commit f31ecced3acf9aac8eccdf78414dea97992205f1.
+
+Verified in that run:
+- the transport service starts in a distinct process with the app UID, is non-exported, Direct-Boot-aware and not a foreground service;
+- asynchronous Messenger identity check completes using the existing Keystore alias;
+- stale generations, a missing parent lifetime token and a second parent attachment are rejected;
+- Android rebinds the still-active BIND_AUTO_CREATE connection after child death; the parent unbinds the replacement Binder before a new generation;
+- child exits after STOP, last-binding release and death of a separate parent lifetime token;
+- the parent event callback remains alive when the independent lifetime-token process dies;
+- the existing-key Direct Boot probe successfully signs before first user unlock;
+- the complete A1 enrollment / real OpenSSH / reverse SOCKS / update / targeted server restart / pre-unlock / revoke scenario remains green.
+
+One Android 11 emulator observation from run 46457318380:
+- bind-to-connected callback: 36 ms;
+- child PSS at measurement: 16,837 KB;
+- child process importance while the parent FGS was active: 125.
+
+These are single emulator observations, not device acceptance values or a memory budget. Measure both target devices before deciding whether the extra process cost is acceptable.
+
+Separate RC3 gate: the same A1 run completed successfully, but the optional real-SSH half-close test still emitted the existing warning that both half-close directions were not verified. It remains an independent candidate-readiness blocker and is not waived by this process-spike result.
+
+Still required before Phase 2 exit:
+- verify the new blocked-worker / emergency-watchdog test;
+- verify repeated bind/unbind cleanup and private-key signing in the child process;
+- test on Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including PSS, importance, Binder death/rebind timing and Direct Boot;
+- review process-global application initialization and confirm that only the parent owns the DiagnosticHistory writer.
+
+No SSH or SOCKS implementation has been moved into the child. This remains a feasibility spike.
 ### Phase 3 — Split supervisor from executor
 
 Refactor the current KeystoreSshTunnelManager responsibilities:
