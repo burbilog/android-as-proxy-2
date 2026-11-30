@@ -523,14 +523,14 @@ payload_ok
 # Measure the main-process watchdog and each fresh executor while exercising
 # repeated real process death. VmRSS is observational (shared pages/JIT vary);
 # threads and FDs have conservative growth tripwires, not memory-budget claims.
-CHURN_CYCLES=\${AAP2_TRANSPORT_CHURN_CYCLES:-25}
+CHURN_CYCLES=${AAP2_TRANSPORT_CHURN_CYCLES:-25}
 [[ "$CHURN_CYCLES" =~ ^[0-9]+$ ]] && [ "$CHURN_CYCLES" -ge 1 ] &&
   [ "$CHURN_CYCLES" -le 1000 ] || {
     echo "Invalid AAP2_TRANSPORT_CHURN_CYCLES=$CHURN_CYCLES" >&2
     exit 2
   }
-METRICS_FILE="/tmp/aap2-transport-churn-\${SDK_LEVEL}.csv"
-METRICS_SUMMARY="/tmp/aap2-transport-churn-\${SDK_LEVEL}.summary"
+METRICS_FILE="/tmp/aap2-transport-churn-${SDK_LEVEL}.csv"
+METRICS_SUMMARY="/tmp/aap2-transport-churn-${SDK_LEVEL}.summary"
 printf 'cycle,parent_pid,parent_rss_kb,parent_threads,parent_fds,child_pid,child_rss_kb,child_threads,child_fds\n' > "$METRICS_FILE"
 BASE_CHILD=$(process_pid "$PKG.transport")
 single_pid "$BASE_CHILD"
