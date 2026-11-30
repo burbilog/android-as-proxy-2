@@ -484,7 +484,6 @@ class TransportExecutorService : Service() {
             val socks = snapshot.socks
             putLong(TransportIpc.KEY_TRANSPORT_GENERATION, snapshot.id)
             putString(TransportIpc.KEY_PHASE, snapshot.phase.name)
-            putLong(TransportIpc.KEY_TRANSPORT_GENERATION, snapshot.id)
             putLong(TransportIpc.KEY_AGE_MS, snapshot.ageMs)
             snapshot.sshUptimeMs?.let { putLong(TransportIpc.KEY_SSH_UPTIME_MS, it) }
             putInt(TransportIpc.KEY_SOCKS_LIMIT, socks.limit)
