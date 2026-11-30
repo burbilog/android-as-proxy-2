@@ -338,12 +338,17 @@ wait "$TEST_PID"
 # Exercise the disposable :transport process after the enrollment test has
 # released its instrumentation session. The child must die on STOP and on
 # parent Binder death, and read the existing Keystore key without exporting it.
+# The enrolled foreground supervisor already owns :transport. Stop it cleanly
+# before standalone lifecycle tests so they do not race or steal its Binder
+# ownership; then explicitly reconnect with the same profile and Keystore key.
+run_test stopForegroundSupervisorBeforeStandaloneChildLifecycleTests "$TRANSPORT_TEST"
 run_test childIsSeparateSameUidProcessAndCanReadExistingKeystoreIdentity "$TRANSPORT_TEST"
 run_test childRejectsStaleGenerationAndSecondParentAttachment "$TRANSPORT_TEST"
 run_test androidRebindsAfterChildDeathAndParentMustUnbindTheNewInstance "$TRANSPORT_TEST"
 run_test repeatedBindUnbindCyclesReleaseEveryChildProcess "$TRANSPORT_TEST"
 run_test blockedWorkerDoesNotPreventStopAndEmergencyWatchdog "$TRANSPORT_TEST"
 run_test childSelfTerminatesWhenItsParentLifetimeTokenDies "$TRANSPORT_TEST"
+run_test resumeForegroundSupervisorAfterStandaloneChildLifecycleTests "$TRANSPORT_TEST"
 # Emit process metrics from instrumentation; log text is diagnostic only and
 # is never used by CI as a state oracle. Require the measurements to be present
 # so a green process-boundary suite cannot silently omit its feasibility data.
