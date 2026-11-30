@@ -41,6 +41,7 @@ class TransportProcessBoundaryTest {
         private val binderRef: AtomicReference<IBinder?>,
         val connection: ServiceConnection,
         val death: CountDownLatch,
+        val disconnected: CountDownLatch,
         val reconnected: CountDownLatch,
         val reconnectedDeath: CountDownLatch
     ) {
@@ -58,6 +59,7 @@ class TransportProcessBoundaryTest {
     private fun bind(serviceClass: Class<out Service>): Bound {
         val connected = CountDownLatch(1)
         val death = CountDownLatch(1)
+        val disconnected = CountDownLatch(1)
         val reconnected = CountDownLatch(1)
         val reconnectedDeath = CountDownLatch(1)
         val connectionCount = AtomicInteger(0)
@@ -80,7 +82,9 @@ class TransportProcessBoundaryTest {
                 }
             }
 
-            override fun onServiceDisconnected(name: android.content.ComponentName) = Unit
+            override fun onServiceDisconnected(name: android.content.ComponentName) {
+                disconnected.countDown()
+            }
             override fun onBindingDied(name: android.content.ComponentName) = Unit
             override fun onNullBinding(name: android.content.ComponentName) {
                 failure.set(IllegalStateException("Service returned a null binding"))
@@ -104,6 +108,7 @@ class TransportProcessBoundaryTest {
             binder,
             connection,
             death,
+            disconnected,
             reconnected,
             reconnectedDeath
         )
@@ -339,6 +344,10 @@ class TransportProcessBoundaryTest {
             await(events, TransportIpc.STOP_ACCEPTED)
             assertTrue("Original child process did not die",
                 child.death.await(10, TimeUnit.SECONDS))
+            assertTrue(
+                "ServiceConnection did not report the child process disconnection",
+                child.disconnected.await(5, TimeUnit.SECONDS)
+            )
 
             // Android keeps a BIND_AUTO_CREATE binding alive after process death
             // and may reconnect it to a freshly created service process. The
