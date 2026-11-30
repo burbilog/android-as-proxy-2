@@ -46,7 +46,6 @@ internal object TransportIpc {
     const val ERROR_BAD_VERSION = "BAD_VERSION"
     const val ERROR_BAD_GENERATION = "BAD_GENERATION"
     const val ERROR_BUSY = "BUSY"
-    const val ERROR_PARENT_TOKEN_MISSING = "PARENT_TOKEN_MISSING"
 }
 
 /**
