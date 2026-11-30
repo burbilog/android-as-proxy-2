@@ -2,7 +2,7 @@ name: A1 disposable Android emulator / real S2 OpenSSH E2E
 
 on:
   pull_request:
-    branches: [develop, master, test/rc3-repeated-reconnect]
+    branches: [develop, master, test/rc3-repeated-reconnect, experiment/sshj-direct-channels]
     paths:
       - 'app/**'
       - 'server/**'
@@ -49,7 +49,7 @@ jobs:
           sh -n scripts/ci-a1-server.sh
           bash -n scripts/ci-a1-android.sh
           python3 -m unittest discover -s scripts -p test_rc3_chaos.py
-          ./gradlew --no-daemon :app:assembleGithubDebug :app:assembleGithubDebugAndroidTest
+          ./gradlew --no-daemon :app:testGithubDebugUnitTest :app:assembleGithubDebug :app:assembleGithubDebugAndroidTest
       - name: Install disposable CI SSH/PAM prerequisites
         run: |
           sudo apt-get update -qq
