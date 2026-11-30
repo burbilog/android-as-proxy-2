@@ -74,11 +74,17 @@ class TransportProcessBoundaryTest {
             }
         }
 
-        assertTrue("bindService failed for " + serviceClass.simpleName,
-            context.bindService(Intent(context, serviceClass), connection, Context.BIND_AUTO_CREATE))
-        assertTrue("Timed out binding " + serviceClass.simpleName,
-            connected.await(10, TimeUnit.SECONDS))
-        failure.get()?.let { throw AssertionError("Could not attach Binder death recipient", it) }
+        val accepted = context.bindService(
+            Intent(context, serviceClass), connection, Context.BIND_AUTO_CREATE)
+        assertTrue("bindService failed for " + serviceClass.simpleName, accepted)
+        if (!connected.await(10, TimeUnit.SECONDS)) {
+            runCatching { context.unbindService(connection) }
+            throw AssertionError("Timed out binding " + serviceClass.simpleName)
+        }
+        failure.get()?.let {
+            runCatching { context.unbindService(connection) }
+            throw AssertionError("Could not attach Binder death recipient", it)
+        }
         return Bound(
             requireNotNull(messenger.get()),
             requireNotNull(binder.get()),
