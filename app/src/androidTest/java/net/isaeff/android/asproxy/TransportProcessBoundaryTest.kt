@@ -131,6 +131,27 @@ class TransportProcessBoundaryTest {
         }
     }
 
+    private fun awaitError(
+        events: LinkedBlockingQueue<Event>,
+        expectedCode: String,
+        seconds: Long = 5
+    ): Event {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+        while (true) {
+            val remaining = deadline - System.nanoTime()
+            check(remaining > 0) { "Timed out waiting for IPC error " + expectedCode }
+            val event = events.poll(remaining, TimeUnit.NANOSECONDS)
+                ?: error("Timed out waiting for IPC error " + expectedCode)
+            if (event.what == TransportIpc.ERROR) {
+                val code = event.data.getString(TransportIpc.KEY_ERROR_CODE)
+                check(code == expectedCode) {
+                    "Expected IPC error " + expectedCode + " but got " + code
+                }
+                return event
+            }
+        }
+    }
+
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
@@ -194,6 +215,75 @@ class TransportProcessBoundaryTest {
                     .getString(TransportIpc.KEY_REASON))
             assertTrue("Child Binder did not die after self-termination",
                 child.death.await(10, TimeUnit.SECONDS))
+        } finally {
+            runCatching { context.unbindService(child.connection) }
+        }
+    }
+
+    @Test
+    fun childRejectsStaleGenerationAndSecondParentAttachment() {
+        val events = LinkedBlockingQueue<Event>()
+        val parentCallback = callback(events)
+        val firstGeneration = UUID.randomUUID().toString()
+        val secondGeneration = UUID.randomUUID().toString()
+        val firstToken = Binder()
+        val secondToken = Binder()
+        val child = bind(TransportExecutorService::class.java)
+        try {
+            val badVersion = Message.obtain(null, TransportIpc.IDENTIFY).apply {
+                replyTo = parentCallback
+                data = Bundle().apply {
+                    putInt(TransportIpc.KEY_VERSION, TransportIpc.VERSION + 1)
+                }
+            }
+            child.messenger.send(badVersion)
+            awaitError(events, TransportIpc.ERROR_BAD_VERSION)
+
+            child.messenger.send(
+                command(
+                    TransportIpc.ATTACH_PARENT,
+                    parentCallback,
+                    firstGeneration,
+                    firstToken
+                )
+            )
+            await(events, TransportIpc.PARENT_ATTACHED)
+
+            child.messenger.send(
+                command(
+                    TransportIpc.ATTACH_PARENT,
+                    parentCallback,
+                    secondGeneration,
+                    secondToken
+                )
+            )
+            awaitError(events, TransportIpc.ERROR_BUSY)
+
+            child.messenger.send(
+                command(TransportIpc.STOP, parentCallback, secondGeneration)
+            )
+            awaitError(events, TransportIpc.ERROR_BAD_GENERATION)
+
+            // The stale STOP and second parent did not retire or adopt the child.
+            child.messenger.send(command(TransportIpc.IDENTIFY, parentCallback))
+            assertEquals(
+                context.packageName + ":transport",
+                await(events, TransportIpc.INFO).data
+                    .getString(TransportIpc.KEY_PROCESS_NAME)
+            )
+
+            child.messenger.send(
+                command(TransportIpc.STOP, parentCallback, firstGeneration)
+            )
+            assertEquals(
+                "STOP_REQUESTED",
+                await(events, TransportIpc.STOP_ACCEPTED).data
+                    .getString(TransportIpc.KEY_REASON)
+            )
+            assertTrue(
+                "Child Binder did not die after valid STOP",
+                child.death.await(10, TimeUnit.SECONDS)
+            )
         } finally {
             runCatching { context.unbindService(child.connection) }
         }
