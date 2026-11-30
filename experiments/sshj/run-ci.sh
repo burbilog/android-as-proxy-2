@@ -17,14 +17,14 @@ user=$(id -un)
 # Refuse rather than interfere with a pre-existing service.
 python3 - <<'PY'
 import socket
-for port in (21122, 21123, 21124):
+for port in (21122, 21123, 21124, 21125, 21126, 21127, 21128):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", port))
 PY
 ssh-keygen -q -t ecdsa -b 256 -N '' -f "$tmp/host"
 ssh-keygen -q -t ecdsa -b 256 -m PEM -N '' -f "$tmp/client"
 printf '[127.0.0.1]:21122 %s\n' "$(cat "$tmp/host.pub")" > "$tmp/known_hosts"
-printf 'restrict,port-forwarding,permitlisten="127.0.0.1:21123",permitlisten="127.0.0.1:21124" %s\n' \
+printf 'restrict,port-forwarding,permitlisten="127.0.0.1:21123",permitlisten="127.0.0.1:21124",permitlisten="127.0.0.1:21125",permitlisten="127.0.0.1:21126",permitlisten="127.0.0.1:21127",permitlisten="127.0.0.1:21128" %s\n' \
   "$(cat "$tmp/client.pub")" > "$tmp/authorized_keys"
 chmod 600 "$tmp/authorized_keys"
 cat > "$tmp/sshd_config" <<EOF
@@ -41,7 +41,7 @@ KbdInteractiveAuthentication no
 AuthenticationMethods publickey
 UsePAM yes
 AllowTcpForwarding remote
-PermitListen 127.0.0.1:21123 127.0.0.1:21124
+PermitListen 127.0.0.1:21123 127.0.0.1:21124 127.0.0.1:21125 127.0.0.1:21126 127.0.0.1:21127 127.0.0.1:21128
 PermitOpen none
 GatewayPorts no
 AllowAgentForwarding no
@@ -88,6 +88,31 @@ else
   echo "QUALIFICATION_DIRECT_EXPLICIT status=failed"
   rc=1
 fi
+# Compare dispatch on the existing SSH reader, without per-open threads.
+# This still uses the diagnostic compliant rejection packet.
+if timeout 180s java -cp "$cp" net.isaeff.aap2.experiment.DirectChannelComparison \
+    "$user" 21122 21124 "$tmp" inline; then
+  echo "QUALIFICATION_INLINE_OPENER status=passed"
+else
+  echo "QUALIFICATION_INLINE_OPENER status=failed"
+  rc=1
+fi
+# Deterministically open a forwarded channel after REQUEST_SUCCESS but
+# before bind() returns. The stock path must reproduce the race and malformed
+# rejection; fixed-port pre-registration must keep the channel usable.
+bind_before=$(sudo wc -l "$tmp/sshd.log" | awk '{print $1}')
+if timeout 60s java -cp "$cp" net.isaeff.aap2.experiment.BindRaceComparison \
+    "$user" 21122 21125 21126 "$tmp"; then
+  if sudo tail -n "+$((bind_before + 1))" "$tmp/sshd.log" | grep -F 'Invalid open failure message'; then
+    echo "QUALIFICATION_BIND_RACE status=reproduced_and_pre_registered"
+  else
+    echo "QUALIFICATION_BIND_RACE status=missing_stock_diagnostic"
+    rc=1
+  fi
+else
+  echo "QUALIFICATION_BIND_RACE status=failed"
+  rc=1
+fi
 # Separate process: use only stock channel confirmation and physical
 # socket ownership; no custom rejection packet is involved.
 if timeout 180s java -cp "$cp" net.isaeff.aap2.experiment.TransportAbortComparison \
@@ -100,14 +125,35 @@ fi
 # Cancel one stalled channel on a healthy transport without draining
 # its peer or dropping an already established sibling.
 if timeout 60s java -cp "$cp" net.isaeff.aap2.experiment.ChannelCancelComparison \
-    "$user" 21122 21124 "$tmp"; then
-  echo "QUALIFICATION_SINGLE_CANCEL status=passed"
+    "$user" 21122 21124 "$tmp" observe; then
+  echo "QUALIFICATION_SINGLE_CANCEL status=observed"
 else
   echo "QUALIFICATION_SINGLE_CANCEL status=failed"
   rc=1
 fi
+# Keep the independent cancellation gate above strict. Separately test
+# bounded whole-generation escalation and a fresh authenticated forward.
+if timeout 60s java -cp "$cp" net.isaeff.aap2.experiment.ChannelCancelComparison \
+    "$user" 21122 21124 "$tmp" escalate; then
+  echo "QUALIFICATION_CANCEL_ESCALATION status=passed"
+else
+  echo "QUALIFICATION_CANCEL_ESCALATION status=failed"
+  rc=1
+fi
+# Repeat healthy rekey under sustained payload traffic, independently
+# of the packet-drop fixture. Any failure remains a failed gate.
+for cycle in 1 2 3; do
+  port=$((21124 + cycle))
+  if timeout 90s java -cp "$cp" net.isaeff.aap2.experiment.BlackholeRekeyComparison \
+      "$user" 21122 "$port" "$tmp" healthy; then
+    echo "QUALIFICATION_REKEY_STRESS cycle=$cycle status=passed"
+  else
+    echo "QUALIFICATION_REKEY_STRESS cycle=$cycle status=failed"
+    rc=1
+  fi
+done
 # Last test: the temporary packet-drop rules are removed by its EXIT trap.
-if bash run-blackhole.sh "$cp" "$user" "$tmp"; then
+if bash run-blackhole.sh "$cp" "$user" "$tmp" 21128; then
   echo "QUALIFICATION_BLACKHOLE status=passed"
 else
   echo "QUALIFICATION_BLACKHOLE status=failed"

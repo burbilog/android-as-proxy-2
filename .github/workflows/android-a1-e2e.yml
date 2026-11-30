@@ -2,7 +2,7 @@ name: A1 disposable Android emulator / real S2 OpenSSH E2E
 
 on:
   pull_request:
-    branches: [develop, master, test/rc3-repeated-reconnect, experiment/sshj-direct-channels]
+    branches: [develop, master, test/rc3-repeated-reconnect, experiment/sshj-direct-channels, experiment/sshj-socks-integration]
     paths:
       - 'app/**'
       - 'server/**'

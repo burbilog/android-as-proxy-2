@@ -136,7 +136,11 @@ public final class BlackholeRekeyComparison {
             } catch (Exception e) {
                 if (!aborted.get()) {
                     failures.incrementAndGet();
-                    System.out.println("BLACKHOLE_UNEXPECTED " + e);
+                    System.out.println("BLACKHOLE_UNEXPECTED channel=" + channel.getID()
+                            + " open=" + channel.isOpen() + " eof=" + channel.isEOF()
+                            + " local_window=" + channel.getLocalWinSize()
+                            + " remote_window=" + channel.getRemoteWinSize() + " error=" + e);
+                    e.printStackTrace(System.out);
                 }
             }
         }
@@ -207,7 +211,13 @@ public final class BlackholeRekeyComparison {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) throw new IllegalArgumentException("user ssh-port remote-port fixture");
+        if (args.length != 4 && !(args.length == 5 && "healthy".equals(args[4])))
+            throw new IllegalArgumentException("user ssh-port remote-port fixture [healthy]");
+        boolean healthyOnly = args.length == 5;
+        int rekeys = healthyOnly ? 50 : 3;
+        int exchanges = healthyOnly ? 1024 : 64;
+        int rekeyPauseMs = 100;
+        int echoPauseMs = 5;
         File dir = new File(args[3]);
         Path ready = dir.toPath().resolve("blackhole-ready");
         Path active = dir.toPath().resolve("blackhole-active");
@@ -220,6 +230,8 @@ public final class BlackholeRekeyComparison {
         SSHClient ssh = new SSHClient(config);
         ssh.setSocketFactory(new TransportAbortComparison.OwnedFactory(physical));
         ssh.setConnectTimeout(TIMEOUT);
+        ssh.getTransport().setDisconnectListener((reason, message) ->
+                System.out.println("BLACKHOLE_DISCONNECT reason=" + reason + " message=" + message));
         // No socket read timeout: the independent progress observation
         // must trigger before ordinary library timeout. Explicit rekey
         // supplies an outstanding request during the network fault.
@@ -239,18 +251,64 @@ public final class BlackholeRekeyComparison {
                  Socket stopped = peer(Integer.parseInt(args[2]), 'W')) {
                 exchange(echo, 0);
                 FutureTask<Void> healthy = new FutureTask<>(() -> {
-                    for (int i = 0; i < 3; i++) ssh.rekey();
+                    for (int i = 0; i < rekeys; i++) {
+                        ssh.rekey();
+                        if (healthyOnly) {
+                            System.out.println("REKEY_COMPLETED index=" + (i + 1));
+                        } else {
+                            System.out.println("REKEY_PREFLIGHT_COMPLETED index=" + (i + 1));
+                        }
+                        // Pace the blackhole preflight exactly like the
+                        // independent healthy stress; back-to-back rekeys
+                        // can interfere with the concurrent channel probe.
+                        Thread.sleep(rekeyPauseMs);
+                    }
                     return null;
                 });
                 Thread healthyThread = start(healthy, "blackhole-healthy-rekey");
                 tasks.add(healthyThread);
-                for (int i = 1; i <= 64; i++) exchange(echo, i);
-                healthy.get(15, TimeUnit.SECONDS);
+                try {
+                    for (int i = 1; i <= exchanges; i++) {
+                        exchange(echo, i);
+                        if (healthyOnly && i % 128 == 0)
+                            System.out.println("REKEY_ECHO_PROGRESS exchanges=" + i);
+                        if (echoPauseMs > 0) Thread.sleep(echoPauseMs);
+                    }
+                } catch (IOException | AssertionError e) {
+                    System.out.println("REKEY_HEALTHY_FAILURE echo=" + e + " rekey_done=" + healthy.isDone()
+                            + " connected=" + ssh.isConnected() + " callbacks=" + handler.callbacks.get()
+                            + " failures=" + handler.failures.get());
+                    System.out.println("REKEY_TASK_STATE " + healthyThread.getState());
+                    for (StackTraceElement frame : healthyThread.getStackTrace())
+                        System.out.println("  at " + frame);
+                    try { healthy.get(1, TimeUnit.SECONDS); }
+                    catch (Exception rekeyError) { rekeyError.printStackTrace(System.out); }
+                    throw e;
+                }
+                healthy.get(healthyOnly ? 45 : 15, TimeUnit.SECONDS);
                 healthyThread.join(1000);
                 check(!healthyThread.isAlive(), "healthy rekey task survived");
-                exchange(echo, 65);
+                exchange(echo, exchanges + 1);
                 check(handler.failures.get() == 0, "failure in healthy control");
-                System.out.println("REKEY_HEALTHY exchanges=3 same_channel_payload=verified");
+                System.out.println("REKEY_HEALTHY rekeys=" + rekeys + " echo_exchanges=" + (exchanges + 2)
+                        + " same_channel_payload=verified");
+                if (healthyOnly) {
+                    handler.aborted.set(true);
+                    physical.close();
+                    handler.writeGate.countDown();
+                    for (Thread t : handler.workers) t.interrupt();
+                    Set<Thread> all = new HashSet<>(library);
+                    all.addAll(handler.workers);
+                    all.addAll(handler.openers);
+                    all.addAll(tasks);
+                    joinAll(all, 8);
+                    for (Integer id : handler.channels)
+                        check(ssh.getConnection().get(id) == null, "stale healthy-control channel");
+                    check(handler.failures.get() == 0, "healthy-control worker failure");
+                    ssh.close();
+                    System.out.println("REKEY_STRESS_RESULT rekeys=" + rekeys + " payload=verified retirement=verified");
+                    return;
+                }
 
                 // Host script installs exact 4-tuple DROP rules in both
                 // directions. Ready/active files contain no credentials.

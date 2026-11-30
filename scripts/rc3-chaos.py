@@ -206,27 +206,64 @@ def operation(args, op, mode, size, pause):
         return False
 
 
+def assert_held_quiet(held):
+    """An EOF/reset or unsolicited byte means a held slot is no longer proven."""
+    readable, _, exceptional = select.select(held, [], held, 0)
+    if readable or exceptional:
+        raise ValueError("held socket became readable/exceptional before release")
+
+
 def capacity(args, relay, label):
     held = []
     ok = False
-    try:
-        for index in range(64):
-            sock = open_proxy(args)
-            held.append(sock)
+    started = time.monotonic()
+
+    def establish(index):
+        sock = open_proxy(args)
+        try:
             greet(sock)
             if relay:
                 connect_target(sock, args)
                 echo(sock, 0x80000000 + index, 128)
-        # All 64 sockets remain held, including the established relays.
-        # Check the 65th request is not admitted, without treating a
-        # timed-out reply as proof of a healthy saturation implementation.
-        with open_proxy(args) as extra:
-            try:
-                greet(extra)
-            except (EOFError, ConnectionResetError, BrokenPipeError):
-                pass
-            else:
-                raise ValueError("65th greeting admitted")
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+
+    try:
+        # Keep setup bounded and concurrent. A slow sequential setup can
+        # outlive the target's 20-second idle timeout (or the SOCKS handshake
+        # deadline), invalidating the assumption that all 64 are still held.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            futures = [pool.submit(establish, index) for index in range(64)]
+            errors = []
+            for future in futures:
+                try:
+                    held.append(future.result())
+                except (OSError, EOFError, ValueError) as exc:
+                    errors.append(exc)
+            if errors:
+                raise errors[0]
+            event("capacity_setup", label=label, relay=relay, held=len(held),
+                  setup_ms=int((time.monotonic() - started) * 1000))
+            assert_held_quiet(held)
+            # All 64 must remain held across the excess admission check.
+            # Timeout is NOT evidence of successful rejection.
+            with open_proxy(args) as extra:
+                try:
+                    greet(extra)
+                except (EOFError, ConnectionResetError, BrokenPipeError):
+                    pass
+                else:
+                    raise ValueError("65th greeting admitted")
+            if relay:
+                # Re-prove payload on every original socket after the
+                # rejection, rather than count sockets that were once open.
+                probes = [pool.submit(echo, sock, 0x81000000 + index, 128)
+                          for index, sock in enumerate(held)]
+                for probe in probes:
+                    probe.result()
+            assert_held_quiet(held)
         ok = True
     except (OSError, EOFError, ValueError) as exc:
         event("capacity_error", label=label, relay=relay, opened=len(held), reason=str(exc))
