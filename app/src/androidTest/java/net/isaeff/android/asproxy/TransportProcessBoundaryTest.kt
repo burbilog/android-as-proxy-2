@@ -34,7 +34,6 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class TransportProcessBoundaryTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
-    private val testContext get() = InstrumentationRegistry.getInstrumentation().context
 
     private data class Event(val what: Int, val data: Bundle)
 
@@ -418,7 +417,7 @@ class TransportProcessBoundaryTest {
         val events = LinkedBlockingQueue<Event>()
         val testObserver = callback(events)
         val generation = UUID.randomUUID().toString()
-        val parent = bind(TransportParentTokenTestService::class.java, testContext)
+        val parent = bind(TransportParentTokenTestService::class.java)
         val child = bind(TransportExecutorService::class.java)
         try {
             parent.messenger.send(
