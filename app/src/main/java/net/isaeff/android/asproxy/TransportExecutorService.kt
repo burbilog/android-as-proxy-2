@@ -245,7 +245,9 @@ class TransportExecutorService : Service() {
      */
     private fun blockTestWorker(replyTo: Messenger?) {
         if (replyTo == null) return
-        if (!BuildConfig.DEBUG) {
+        val debugBuild = applicationInfo.flags and
+            android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        if (!debugBuild) {
             send(replyTo, TransportIpc.ERROR) {
                 putString(TransportIpc.KEY_ERROR_CODE, "TEST_ONLY_DISABLED")
             }
