@@ -1,15 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
-        <!-- Separate disposable process so a test can kill only the parent Binder owner. -->
-        <service
-            android:name=".TransportParentTokenTestService"
-            android:directBootAware="true"
-            android:enabled="true"
-            android:exported="false"
-            android:process="net.isaeff.android.asproxy2.transporttestparent"
-            android:stopWithTask="false" />
-
         <!-- This receiver runs in the same process as the production transport service. -->
         <receiver
             android:name=".TransportDirectBootProbeReceiver"
