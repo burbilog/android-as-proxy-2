@@ -319,14 +319,15 @@ Exit gate: process lifecycle and self-termination are demonstrated on both targe
 
 This is preliminary automated evidence, not the Phase 2 exit gate. It does not replace tests on the Zebra TC21 / Android 11 or Seuic Cruise2 / Android 14.
 
-Successful A1 run: GitHub Actions run 46458831108, commit f31ecced3acf9aac8eccdf78414dea97992205f1.
+Successful A1 runs: GitHub Actions run 46458831108 (initial process-boundary suite) and run 46461846988 (child signing, blocked-worker and ten-cycle cleanup), on the process-spike branch.
 
 Verified in that run:
 - the transport service starts in a distinct process with the app UID, is non-exported, Direct-Boot-aware and not a foreground service;
-- asynchronous Messenger identity check completes using the existing Keystore alias;
+- asynchronous Messenger identity check completes using the existing Keystore alias, and the child performs a real signature operation with the existing private key;
 - stale generations, a missing parent lifetime token and a second parent attachment are rejected;
 - Android rebinds the still-active BIND_AUTO_CREATE connection after child death; the parent unbinds the replacement Binder before a new generation;
-- child exits after STOP, last-binding release and death of a separate parent lifetime token;
+- ten repeated bind/unbind cycles each release their child process;
+- child exits after STOP, last-binding release, a permanently blocked worker and death of a separate parent lifetime token;
 - the parent event callback remains alive when the independent lifetime-token process dies;
 - the existing-key Direct Boot probe successfully signs before first user unlock;
 - Aap2Application gates DiagnosticEvents.initialize() through AndroidProcessIdentity.isMainProcess(); the child and debug lifetime-token process therefore do not start another DiagnosticHistory writer;
@@ -342,8 +343,7 @@ These are single emulator observations, not device acceptance values or a memory
 Separate RC3 gate: the same A1 run completed successfully, but the optional real-SSH half-close test still emitted the existing warning that both half-close directions were not verified. It remains an independent candidate-readiness blocker and is not waived by this process-spike result.
 
 Still required before Phase 2 exit:
-- verify the new blocked-worker / emergency-watchdog test;
-- verify repeated bind/unbind cleanup and private-key signing in the child process;
+- verify the newly added strict 2-second blocked-worker shutdown bound and capture actual startup / shutdown metrics in CI;
 - test on Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including PSS, importance, Binder death/rebind timing and Direct Boot;
 - confirm on both target devices that no vendor-specific process/application initialization changes the single-writer behavior.
 
