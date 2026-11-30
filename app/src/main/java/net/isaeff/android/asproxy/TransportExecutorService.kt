@@ -149,7 +149,15 @@ class TransportExecutorService : Service() {
             TransportIpc.IDENTIFY -> identify(message.replyTo)
             TransportIpc.ATTACH_PARENT -> attachParent(message)
             TransportIpc.CHECK_EXISTING_IDENTITY -> checkExistingIdentity(message)
-            TransportIpc.TEST_BLOCK_WORKER -> blockTestWorker(message.replyTo)
+            TransportIpc.TEST_BLOCK_WORKER -> {
+                if (!matchesGeneration(data)) {
+                    send(message.replyTo, TransportIpc.ERROR) {
+                        putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
+                    }
+                } else {
+                    blockTestWorker(message.replyTo)
+                }
+            }
             TransportIpc.STOP -> {
                 if (!matchesGeneration(data)) {
                     send(message.replyTo, TransportIpc.ERROR) {
