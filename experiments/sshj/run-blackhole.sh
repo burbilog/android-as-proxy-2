@@ -4,7 +4,7 @@ set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "${AAP2_DISPOSABLE_SSHJ_TEST:-}" == YES ]]
 [[ $# == 4 ]]
 remote_port=$4
-[[ "$remote_port" =~ ^2112[0-8]$ ]]
+[[ "$remote_port" =~ ^2112[3-8]$ ]]
 cp=$1
 user=$2
 tmp=$3
@@ -46,7 +46,7 @@ done
 [[ -s "$tmp/blackhole-ready" ]]
 client_port=$(cat "$tmp/blackhole-ready")
 [[ "$client_port" =~ ^[0-9]{4,5}$ ]]
-(( client_port > 1024 && client_port <= 65535 && client_port != 21122 && client_port != 21124 ))
+(( client_port > 1024 && client_port <= 65535 && client_port != 21122 && client_port != remote_port ))
 out_rule=(-o lo -p tcp -s 127.0.0.1 -d 127.0.0.1 --sport "$client_port" --dport 21122 -m comment --comment "$tag" -j DROP)
 in_rule=(-o lo -p tcp -s 127.0.0.1 -d 127.0.0.1 --sport 21122 --dport "$client_port" -m comment --comment "$tag" -j DROP)
 sudo iptables -w 5 -I OUTPUT 1 "${out_rule[@]}"
