@@ -34,6 +34,10 @@ run_test() {
   printf '%s\n' "$output"
   grep -q 'OK (1 test)' <<<"$output" || {
     echo "A1 instrumentation FAILED: $method" >&2
+    # Structured transport milestones are emitted by the disposable child.
+    # Print them on failure for diagnosis; they are not used as a state oracle.
+    adb logcat -d -t 3000 -s AAP2-TRANSPORT-P0 >&2 || true
+    adb shell ps -A | grep -E "$PKG|transport" >&2 || true
     return 1
   }
 }
