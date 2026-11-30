@@ -10,8 +10,10 @@ import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import android.os.RemoteException
+import android.os.SystemClock
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** Versioned, bounded Messenger protocol shared by the parent and :transport process. */
 internal object TransportIpc {
@@ -58,9 +60,11 @@ internal object TransportIpc {
 class TransportExecutorService : Service() {
     private val retirementRequested = AtomicBoolean(false)
     private val identityCheckStarted = AtomicBoolean(false)
+    private val terminationDeadlineElapsedMs = AtomicLong(0)
     private val lifecycleLock = Any()
 
     private lateinit var ipcThread: HandlerThread
+    private lateinit var emergencyWatchdog: Thread
     private lateinit var messenger: Messenger
 
     @Volatile private var generationId: String? = null
@@ -73,6 +77,25 @@ class TransportExecutorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // Pre-started independently of the IPC and transport workers. Once
+        // retirement is requested, this thread owns the hard self-exit deadline.
+        emergencyWatchdog = Thread({
+            while (!Thread.currentThread().isInterrupted) {
+                val deadline = terminationDeadlineElapsedMs.get()
+                if (deadline != 0L && SystemClock.elapsedRealtime() >= deadline) {
+                    Process.killProcess(Process.myPid())
+                    return@Thread
+                }
+                try {
+                    Thread.sleep(50)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }, "AAP2-transport-emergency-watchdog").apply {
+            isDaemon = true
+            start()
+        }
         ipcThread = HandlerThread("AAP2-transport-ipc").apply { start() }
         messenger = Messenger(Handler(ipcThread.looper) { message ->
             handleMessage(message)
@@ -149,7 +172,10 @@ class TransportExecutorService : Service() {
             }
             return
         }
-        if (message.replyTo == null) return
+        if (message.replyTo == null) {
+            requestSelfTermination("PARENT_CALLBACK_MISSING", null, TransportIpc.STOP_ACCEPTED)
+            return
+        }
 
         val accepted = synchronized(lifecycleLock) {
             if (retirementRequested.get() || generationId != null || parentToken != null) {
@@ -249,21 +275,12 @@ class TransportExecutorService : Service() {
         replyWhat: Int
     ) {
         if (!retirementRequested.compareAndSet(false, true)) return
+        // The watchdog already exists, so retirement does not depend on
+        // allocating or scheduling another thread after resources are stuck.
+        terminationDeadlineElapsedMs.set(SystemClock.elapsedRealtime() + 300)
         send(replyTo ?: parentCallback, replyWhat) {
             putString(TransportIpc.KEY_REASON, reason)
             generationId?.let { putString(TransportIpc.KEY_GENERATION_ID, it) }
-        }
-        Thread({
-            try {
-                // Give the one-way acknowledgement time to enter Binder's queue.
-                Thread.sleep(250)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-            Process.killProcess(Process.myPid())
-        }, "AAP2-transport-self-terminate").apply {
-            isDaemon = true
-            start()
         }
     }
 
@@ -272,6 +289,7 @@ class TransportExecutorService : Service() {
             runCatching { token.unlinkToDeath(parentDeathRecipient, 0) }
         }
         if (::ipcThread.isInitialized) ipcThread.quitSafely()
+        if (::emergencyWatchdog.isInitialized) emergencyWatchdog.interrupt()
         super.onDestroy()
     }
 }
