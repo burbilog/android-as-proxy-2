@@ -315,6 +315,7 @@ wait "$TEST_PID"
 # parent Binder death, and read the existing Keystore key without exporting it.
 run_test childIsSeparateSameUidProcessAndCanReadExistingKeystoreIdentity "$TRANSPORT_TEST"
 run_test childRejectsStaleGenerationAndSecondParentAttachment "$TRANSPORT_TEST"
+run_test childSelfTerminatesAfterItsLastBindingIsReleased "$TRANSPORT_TEST"
 run_test childSelfTerminatesWhenItsParentBinderDies "$TRANSPORT_TEST"
 
 cp app/build/outputs/apk/github/debug/app-github-debug.apk /tmp/aap2-a1-v20000.apk
