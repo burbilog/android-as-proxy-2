@@ -450,14 +450,12 @@ class TransportProcessBoundaryTest {
             val stopStartedMs = SystemClock.elapsedRealtime()
             child.messenger.send(command(TransportIpc.STOP, parentCallback, generation))
             await(events, TransportIpc.STOP_ACCEPTED)
+            val childDied = child.death.await(2, TimeUnit.SECONDS)
+            val stopToDeathMs = SystemClock.elapsedRealtime() - stopStartedMs
+            Log.i("AAP2-TRANSPORT-P0", "BLOCKED_WORKER_STOP_TO_DEATH_MS=" + stopToDeathMs)
             assertTrue(
-                "Emergency watchdog did not kill child with a blocked worker",
-                child.death.await(5, TimeUnit.SECONDS)
-            )
-            Log.i(
-                "AAP2-TRANSPORT-P0",
-                "BLOCKED_WORKER_STOP_TO_DEATH_MS=" +
-                    (SystemClock.elapsedRealtime() - stopStartedMs)
+                "Emergency watchdog did not kill child within 2 seconds with a blocked worker",
+                childDied && stopToDeathMs < 2_000
             )
         } finally {
             unbindAndAwaitReboundDeath(child)
