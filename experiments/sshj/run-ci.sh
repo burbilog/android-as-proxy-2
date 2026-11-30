@@ -97,6 +97,15 @@ else
   echo "QUALIFICATION_ABORT status=failed"
   rc=1
 fi
+# Cancel one stalled channel on a healthy transport without draining
+# its peer or dropping an already established sibling.
+if timeout 60s java -cp "$cp" net.isaeff.aap2.experiment.ChannelCancelComparison \
+    "$user" 21122 21124 "$tmp"; then
+  echo "QUALIFICATION_SINGLE_CANCEL status=passed"
+else
+  echo "QUALIFICATION_SINGLE_CANCEL status=failed"
+  rc=1
+fi
 # Last test: the temporary packet-drop rules are removed by its EXIT trap.
 if bash run-blackhole.sh "$cp" "$user" "$tmp"; then
   echo "QUALIFICATION_BLACKHOLE status=passed"
