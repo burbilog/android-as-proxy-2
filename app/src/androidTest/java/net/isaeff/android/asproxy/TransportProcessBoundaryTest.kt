@@ -134,12 +134,14 @@ class TransportProcessBoundaryTest {
     private fun command(
         what: Int,
         replyTo: Messenger,
-        generation: String? = null
+        generation: String? = null,
+        parentToken: IBinder? = null
     ) = Message.obtain(null, what).apply {
         this.replyTo = replyTo
         data = Bundle().apply {
             putInt(TransportIpc.KEY_VERSION, TransportIpc.VERSION)
             if (generation != null) putString(TransportIpc.KEY_GENERATION_ID, generation)
+            if (parentToken != null) putBinder(TransportIpc.KEY_PARENT_TOKEN, parentToken)
         }
     }
 
@@ -207,6 +209,7 @@ class TransportProcessBoundaryTest {
 
         val events = LinkedBlockingQueue<Event>()
         val parentCallback = callback(events)
+        val parentToken = Binder()
         val generation = UUID.randomUUID().toString()
         val bindStartedMs = SystemClock.elapsedRealtime()
         val child = bind(TransportExecutorService::class.java)
@@ -239,7 +242,7 @@ class TransportProcessBoundaryTest {
             )
 
             child.messenger.send(command(
-                TransportIpc.ATTACH_PARENT, parentCallback, generation
+                TransportIpc.ATTACH_PARENT, parentCallback, generation, parentToken
             ))
             assertEquals(generation,
                 await(events, TransportIpc.PARENT_ATTACHED).data
@@ -278,6 +281,8 @@ class TransportProcessBoundaryTest {
     fun childRejectsStaleGenerationAndSecondParentAttachment() {
         val events = LinkedBlockingQueue<Event>()
         val parentCallback = callback(events)
+        val parentToken = Binder()
+        val secondParentToken = Binder()
         val firstGeneration = UUID.randomUUID().toString()
         val secondGeneration = UUID.randomUUID().toString()
         val child = bind(TransportExecutorService::class.java)
@@ -295,7 +300,8 @@ class TransportProcessBoundaryTest {
                 command(
                     TransportIpc.ATTACH_PARENT,
                     parentCallback,
-                    firstGeneration
+                    firstGeneration,
+                    parentToken
                 )
             )
             await(events, TransportIpc.PARENT_ATTACHED)
@@ -304,7 +310,8 @@ class TransportProcessBoundaryTest {
                 command(
                     TransportIpc.ATTACH_PARENT,
                     parentCallback,
-                    secondGeneration
+                    secondGeneration,
+                    secondParentToken
                 )
             )
             awaitError(events, TransportIpc.ERROR_BUSY)
@@ -343,11 +350,12 @@ class TransportProcessBoundaryTest {
     fun androidRebindsAfterChildDeathAndParentMustUnbindTheNewInstance() {
         val events = LinkedBlockingQueue<Event>()
         val parentCallback = callback(events)
+        val parentToken = Binder()
         val generation = UUID.randomUUID().toString()
         val child = bind(TransportExecutorService::class.java)
         try {
             child.messenger.send(
-                command(TransportIpc.ATTACH_PARENT, parentCallback, generation)
+                command(TransportIpc.ATTACH_PARENT, parentCallback, generation, parentToken)
             )
             await(events, TransportIpc.PARENT_ATTACHED)
 
@@ -414,9 +422,13 @@ class TransportProcessBoundaryTest {
 
             // This Messenger Binder is hosted by the parent test service
             // process. It is both the child's callback and its death token.
+            val parentToken = requireNotNull(
+                await(events, TransportParentTokenTestIpc.OBSERVER_REGISTERED)
+                    .data.getBinder(TransportIpc.KEY_PARENT_TOKEN)
+            )
             val parentCallback = Messenger(parent.binder)
             child.messenger.send(
-                command(TransportIpc.ATTACH_PARENT, parentCallback, generation)
+                command(TransportIpc.ATTACH_PARENT, parentCallback, generation, parentToken)
             )
             assertEquals(
                 generation,
