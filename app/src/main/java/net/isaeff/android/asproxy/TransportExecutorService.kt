@@ -221,14 +221,19 @@ class TransportExecutorService : Service() {
     }
 
     private fun checkExistingIdentity(message: Message) {
+        // Android recycles the inbound Message as soon as handleMessage returns.
+        // Capture its callback before starting asynchronous work; never read
+        // message.replyTo (or other Message fields) from the worker thread.
+        val replyTo = message.replyTo
         if (!matchesGeneration(message.data ?: Bundle())) {
-            send(message.replyTo, TransportIpc.ERROR) {
+            send(replyTo, TransportIpc.ERROR) {
                 putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
             }
             return
         }
+        if (replyTo == null) return
         if (!identityCheckStarted.compareAndSet(false, true)) {
-            send(message.replyTo, TransportIpc.ERROR) {
+            send(replyTo, TransportIpc.ERROR) {
                 putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BUSY)
             }
             return
@@ -237,7 +242,7 @@ class TransportExecutorService : Service() {
         // Keystore provider calls can block. Never run them on the IPC
         // HandlerThread: STOP and parent-death handling must stay responsive.
         val requestedGeneration = generationId
-        send(message.replyTo, TransportIpc.IDENTITY_CHECK_STARTED) {
+        send(replyTo, TransportIpc.IDENTITY_CHECK_STARTED) {
             putString(TransportIpc.KEY_GENERATION_ID, requestedGeneration)
         }
         Thread({
@@ -262,7 +267,7 @@ class TransportExecutorService : Service() {
                 val result = if (digest == null) TransportIpc.RESULT_KEYSTORE_UNAVAILABLE
                     else TransportIpc.RESULT_OK
                 Log.i("AAP2-TRANSPORT-P0", "KEYSTORE_RESULT_READY " + result)
-                send(message.replyTo, TransportIpc.IDENTITY_RESULT) {
+                send(replyTo, TransportIpc.IDENTITY_RESULT) {
                     putString(TransportIpc.KEY_RESULT, result)
                     putLong(TransportIpc.KEY_DURATION_MS,
                         SystemClock.elapsedRealtime() - checkStartedMs)
