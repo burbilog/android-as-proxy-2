@@ -109,9 +109,9 @@ internal object DiagnosticEvents {
 class Aap2Application : Application() {
     override fun onCreate() {
         super.onCreate()
-        // DiagnosticHistory has a single process-local writer. The transport
-        // child and debug test helper processes forward events to the parent;
-        // they must never open the same history files independently.
+        // DiagnosticHistory has a single process-local writer. Only the main
+        // process initializes it; the future transport child will forward its
+        // structured events to the parent instead of opening these files.
         if (AndroidProcessIdentity.isMainProcess(this)) {
             DiagnosticEvents.initialize(this)
         }
