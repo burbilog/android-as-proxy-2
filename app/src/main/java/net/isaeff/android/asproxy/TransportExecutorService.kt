@@ -25,7 +25,7 @@ internal object TransportIpc {
     const val INFO = 101
     const val PARENT_ATTACHED = 102
     const val IDENTITY_RESULT = 103
-    const val STOP_ACK = 104
+    const val STOP_ACCEPTED = 104
     const val PARENT_DIED = 105
     const val ERROR = 199
 
@@ -85,12 +85,12 @@ class TransportExecutorService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // The executor is bound-only. An accidental start must not turn it
         // into an independently sticky service or a second foreground service.
-        requestSelfTermination("UNEXPECTED_START", null, TransportIpc.STOP_ACK)
+        requestSelfTermination("UNEXPECTED_START", null, TransportIpc.STOP_ACCEPTED)
         return START_NOT_STICKY
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        requestSelfTermination("UNBOUND", parentCallback, TransportIpc.STOP_ACK)
+        requestSelfTermination("UNBOUND", parentCallback, TransportIpc.STOP_ACCEPTED)
         return false
     }
 
@@ -113,7 +113,7 @@ class TransportExecutorService : Service() {
                         putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
                     }
                 } else {
-                    requestSelfTermination("STOP_REQUESTED", message.replyTo, TransportIpc.STOP_ACK)
+                    requestSelfTermination("STOP_REQUESTED", message.replyTo, TransportIpc.STOP_ACCEPTED)
                 }
             }
             else -> send(message.replyTo, TransportIpc.ERROR) {
