@@ -1377,7 +1377,8 @@ def socks_target_address(host):
             encoded = host.encode('idna')
         except UnicodeError:
             raise ValueError('invalid IDNA probe target host')
-        labels = encoded.rstrip(b'.').split(b'.')
+        normalized = encoded[:-1] if encoded.endswith(b'.') else encoded
+        labels = normalized.split(b'.')
         if (not encoded or len(encoded) > 255 or not labels or
                 any(not label or len(label) > 63 or label.startswith(b'-') or
                     label.endswith(b'-') or
