@@ -200,6 +200,43 @@ class TransportProcessBoundaryTest {
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
 
     @Test
+    fun measureActiveTransportChildWhileParentForegroundServiceRuns() {
+        assertTrue("Parent foreground supervisor must be connected",
+            DirectBootTunnelProfile.wantsConnection(context))
+        assertEquals(ConnectionState.CONNECTED, ConnectionStateHolder.connectionState.value)
+
+        val events = LinkedBlockingQueue<Event>()
+        val parentCallback = callback(events)
+        val bindStartedMs = SystemClock.elapsedRealtime()
+        val child = bind(TransportExecutorService::class.java)
+        val bindDurationMs = SystemClock.elapsedRealtime() - bindStartedMs
+        try {
+            child.messenger.send(command(TransportIpc.IDENTIFY, parentCallback))
+            val info = await(events, TransportIpc.INFO).data
+            assertEquals(context.packageName + ".transport",
+                info.getString(TransportIpc.KEY_PROCESS_NAME))
+            assertEquals(context.applicationInfo.uid, info.getInt(TransportIpc.KEY_UID))
+            val childPid = info.getInt(TransportIpc.KEY_PID)
+            assertNotEquals(Process.myPid(), childPid)
+
+            val activityManager =
+                context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val childPssKb = activityManager.getProcessMemoryInfo(intArrayOf(childPid))
+                .firstOrNull()?.totalPss ?: -1
+            val childImportance = activityManager.runningAppProcesses
+                ?.firstOrNull { it.pid == childPid }?.importance ?: -1
+            assertTrue("Bound child must not be cached while parent FGS is active: $childImportance",
+                childImportance in 0..ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE)
+            Log.i("AAP2-TRANSPORT-P0",
+                "PARENT_FGS_ACTIVE=true BIND_MS=$bindDurationMs CHILD_PID=$childPid " +
+                    "CHILD_PSS_KB=$childPssKb CHILD_IMPORTANCE=$childImportance")
+        } finally {
+            // The main supervisor remains bound and retains ownership.
+            child.boundContext.unbindService(child.connection)
+        }
+    }
+
+    @Test
     fun stopForegroundSupervisorBeforeStandaloneChildLifecycleTests() {
         assertTrue("A1 requires an enrolled Direct Boot profile",
             DirectBootTunnelProfile.hasProfile(context))

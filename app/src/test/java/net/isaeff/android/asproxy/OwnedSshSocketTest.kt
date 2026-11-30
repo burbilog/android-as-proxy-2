@@ -24,6 +24,33 @@ class OwnedSshSocketTest {
         assertTrue("Condition did not become true", condition())
     }
 
+    @Test fun inputProgressAgeTracksSuccessfulInboundReadsOnly() {
+        val now = AtomicLong(100L)
+        val factory = OwnedSshSocket(resolver(), nowNs = { now.get() })
+        val socket = object : Socket() {
+            private val input = java.io.ByteArrayInputStream(byteArrayOf(1, 2, 3))
+            override fun getInputStream(): java.io.InputStream = input
+        }
+        val input = factory.getInputStream(socket)
+        assertNull(factory.inputProgressAgeMs)
+
+        assertEquals(1, input.read())
+        assertEquals(0L, factory.inputProgressAgeMs)
+
+        now.set(150L)
+        val buffer = ByteArray(1)
+        assertEquals(1, input.read(buffer, 0, 1))
+        assertEquals(0L, factory.inputProgressAgeMs)
+
+        now.set(200L)
+        assertEquals(1, input.read())
+        assertEquals(0L, factory.inputProgressAgeMs)
+
+        now.set(250L)
+        assertEquals(-1, input.read())
+        assertEquals(50L, factory.inputProgressAgeMs)
+    }
+
     @Test fun closedBeforeCreationNeverAllocatesSocketOrResolvesName() {
         val allocations = AtomicInteger()
         val lookups = AtomicInteger()

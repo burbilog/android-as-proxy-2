@@ -201,6 +201,7 @@ internal class KeystoreSshTunnelManager(
                     DiagnosticEvents.event(Code.SSH_CONNECT_START, gen.id)
                     connectSession(attempt)
                     ensureLive(gen)
+                    gen.setSessionConnected(attempt.isConnected)
                     DiagnosticEvents.event(Code.SSH_CONNECTED, gen.id, Severity.INFO,
                         Field.number(Key.DURATION_MS, SystemClock.elapsedRealtime() - sshStarted))
 
@@ -229,9 +230,11 @@ internal class KeystoreSshTunnelManager(
                         delay(1000L)
                         ensureLive(gen)
                         if (!attempt.isConnected) {
+                            gen.setSessionConnected(false)
                             gen.requestStop(TransportGeneration.StopReason.SSH_LOST)
                             throw JSchException("SSH connection lost")
                         }
+                        gen.setSessionConnected(true)
                         if (!singleAttempt) publishWhileRunning {
                             ConnectionStateHolder.setTrafficBytes(totalRx + gen.proxy.bytesFromInternet,
                                 totalTx + gen.proxy.bytesToInternet)
@@ -291,6 +294,7 @@ internal class KeystoreSshTunnelManager(
                 } finally {
                     // No suspend/cancellable join here: cancellation cannot
                     // bypass ownership retirement or release the process gate.
+                    gen.setSessionConnected(false)
                     gen.requestStop(TransportGeneration.StopReason.ATTEMPT_ENDED)
                     if (!singleAttempt) publishWhileRunning {
                         ConnectionStateHolder.setState(ConnectionState.RETRYING)

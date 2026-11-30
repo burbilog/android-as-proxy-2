@@ -89,6 +89,7 @@ internal object TransportIpc {
     const val KEY_CONNECTED = "connected"
     const val KEY_AGE_MS = "age_ms"
     const val KEY_SSH_UPTIME_MS = "ssh_uptime_ms"
+    const val KEY_SSH_INPUT_AGE_MS = "ssh_input_age_ms"
     const val KEY_SOCKS_LIMIT = "socks_limit"
     const val KEY_OCCUPIED = "occupied"
     const val KEY_FREE = "free"
@@ -185,6 +186,8 @@ internal object TransportIpc {
             ageMs = data.getLong(KEY_AGE_MS, 0L),
             sshUptimeMs = if (data.containsKey(KEY_SSH_UPTIME_MS))
                 data.getLong(KEY_SSH_UPTIME_MS) else null,
+            sshInputProgressAgeMs = if (data.containsKey(KEY_SSH_INPUT_AGE_MS))
+                data.getLong(KEY_SSH_INPUT_AGE_MS) else null,
             socks = socks,
             sshThreads = data.getInt(KEY_SSH_THREADS, 0),
             forwarded = data.getInt(KEY_FORWARDED, 0),
@@ -497,6 +500,9 @@ class TransportExecutorService : Service() {
             putString(TransportIpc.KEY_PHASE, snapshot.phase.name)
             putLong(TransportIpc.KEY_AGE_MS, snapshot.ageMs)
             snapshot.sshUptimeMs?.let { putLong(TransportIpc.KEY_SSH_UPTIME_MS, it) }
+            snapshot.sshInputProgressAgeMs?.let {
+                putLong(TransportIpc.KEY_SSH_INPUT_AGE_MS, it)
+            }
             putInt(TransportIpc.KEY_SOCKS_LIMIT, socks.limit)
             putInt(TransportIpc.KEY_OCCUPIED, socks.occupied)
             putInt(TransportIpc.KEY_FREE, socks.free)
@@ -520,8 +526,6 @@ class TransportExecutorService : Service() {
             putLong(TransportIpc.KEY_OLDEST_MS, socks.oldestMs)
             putLong(TransportIpc.KEY_WRITE_AGE_MS, socks.writeAgeMs)
             putBoolean(TransportIpc.KEY_LISTENER, socks.listenerRunning)
-            putLongArray(TransportIpc.KEY_TERMINATIONS,
-                Socks5ProxyServer.CloseReason.values().map { socks.terminations[it] ?: 0L }.toLongArray())
             putInt(TransportIpc.KEY_SSH_THREADS, snapshot.sshThreads)
             putInt(TransportIpc.KEY_FORWARDED, snapshot.forwarded)
             putInt(TransportIpc.KEY_FORWARD_CREATING, snapshot.creating)

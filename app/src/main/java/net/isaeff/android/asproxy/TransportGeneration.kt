@@ -5,6 +5,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+/** JSch keepalive is primary (15s x 2); 30s additional grace is the watchdog backstop. */
+internal const val SSH_INPUT_STALE_MS = 60_000L
+
 /**
  * One SSH attempt, including a partially started attempt. The blocking
  * supervisor owns Session calls. An independent watchdog seals admission and
@@ -23,6 +26,7 @@ internal class TransportGeneration(
     val id = sequence.incrementAndGet()
     private val createdNs = nowNs()
     private var connectedNs: Long? = null
+    @Volatile private var sessionConnected = false
     private val lock = Any()
     private var phase = Phase.STARTING
     private var deadlineNs: Long? = null
@@ -49,6 +53,10 @@ internal class TransportGeneration(
 
     val stopReason: StopReason? get() = synchronized(lock) { reason }
     val currentPhase: Phase get() = synchronized(lock) { phase }
+
+    fun setSessionConnected(connected: Boolean) {
+        sessionConnected = connected
+    }
     val failurePhase: Phase get() = synchronized(lock) { stoppedFrom ?: phase }
 
     private val watchdog = Thread(::watch, "AAP2-generation-$id-watchdog").apply { isDaemon = true }
@@ -61,7 +69,7 @@ internal class TransportGeneration(
 
     data class Snapshot(
         val id: Long, val phase: Phase, val reason: StopReason?, val stoppedFrom: Phase?,
-        val ageMs: Long, val sshUptimeMs: Long?,
+        val ageMs: Long, val sshUptimeMs: Long?, val sshInputProgressAgeMs: Long?,
         val socks: Socks5ProxyServer.Snapshot,
         val sshThreads: Int, val forwarded: Int, val creating: Int
     )
@@ -72,6 +80,7 @@ internal class TransportGeneration(
             val forwarding = forwarded?.snapshot()
             Snapshot(id, phase, reason, stoppedFrom, TimeUnit.NANOSECONDS.toMillis((now - createdNs).coerceAtLeast(0)),
                 connectedNs?.let { TimeUnit.NANOSECONDS.toMillis(((stoppedNs ?: now) - it).coerceAtLeast(0)) },
+                transport.inputProgressAgeMs,
                 proxy.snapshot(), threads.liveCount(), forwarding?.sockets ?: 0, forwarding?.creating ?: 0)
         }
     }
@@ -160,6 +169,9 @@ internal class TransportGeneration(
             DiagnosticEvents.Key.SSH_DNS_TIMEOUTS to ssh.timeouts, DiagnosticEvents.Key.SSH_DNS_REJECTED to ssh.rejected
         ).map { DiagnosticEvents.Field.number(it.first, it.second) }.toMutableList()
         state.sshUptimeMs?.let { numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.SSH_UPTIME_MS, it)) }
+        state.sshInputProgressAgeMs?.let {
+            numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.SSH_INPUT_AGE_MS, it))
+        }
         writer?.let {
             numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.DROPPED, it.dropped))
             numbers.add(DiagnosticEvents.Field.number(DiagnosticEvents.Key.WRITER_FAILURES, it.failures))
@@ -234,6 +246,15 @@ internal class TransportGeneration(
             synchronized(lock) {
                 val deadline = deadlineNs
                 if (deadline != null && nowNs() - deadline >= 0L) seal(StopReason.DEADLINE)
+            }
+            if (currentPhase == Phase.READY && sessionConnected) {
+                val inputAge = transport.inputProgressAgeMs
+                if (inputAge != null && inputAge >= SSH_INPUT_STALE_MS) {
+                    DiagnosticEvents.event(DiagnosticEvents.Code.SSH_DISCONNECTED, id,
+                        DiagnosticEvents.Severity.WARN,
+                        DiagnosticEvents.Field.number(DiagnosticEvents.Key.SSH_INPUT_AGE_MS, inputAge))
+                    requestStop(StopReason.SSH_LOST)
+                }
             }
             if (nowNs() - nextSample >= 0L) {
                 sample()

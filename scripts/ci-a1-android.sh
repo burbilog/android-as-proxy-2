@@ -338,6 +338,8 @@ wait "$TEST_PID"
 # Exercise the disposable :transport process after the enrollment test has
 # released its instrumentation session. The child must die on STOP and on
 # parent Binder death, and read the existing Keystore key without exporting it.
+# Capture the child's real importance/PSS while it is still bound by the parent FGS.
+run_test measureActiveTransportChildWhileParentForegroundServiceRuns "$TRANSPORT_TEST"
 # The enrolled foreground supervisor already owns :transport. Stop it cleanly
 # before standalone lifecycle tests so they do not race or steal its Binder
 # ownership; then explicitly reconnect with the same profile and Keystore key.

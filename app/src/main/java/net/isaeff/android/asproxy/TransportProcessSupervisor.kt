@@ -305,6 +305,7 @@ internal class TransportProcessSupervisor(
             var lastHeartbeatMs = SystemClock.elapsedRealtime()
             var failure: AttemptOutcome.Failed? = null
             var lastSnapshot: TransportGeneration.Snapshot? = null
+            var lastSessionConnected: Boolean? = null
             var lastUserDns: BoundedDnsResolver.Snapshot? = null
             var lastSshDns: BoundedDnsResolver.Snapshot? = null
             var remoteStarted = false
@@ -459,6 +460,15 @@ internal class TransportProcessSupervisor(
                     if (!waitingForDeath && startSent && now - lastHeartbeatMs > 20_000L) {
                         requestStop(StopReason.HEALTH_TIMEOUT)
                     }
+                    val latest = lastSnapshot
+                    if (!waitingForDeath && startSent && latest?.phase == TransportGeneration.Phase.READY) {
+                        val staleInput = latest.sshInputProgressAgeMs
+                            ?.let { it >= SSH_INPUT_STALE_MS } == true
+                        if (lastSessionConnected == false ||
+                            (lastSessionConnected == true && staleInput)) {
+                            requestStop(StopReason.HEALTH_TIMEOUT)
+                        }
+                    }
 
                     if (requestedStop != null && !attached &&
                         !bindRecoveryStuckReported && now - bindDeadlineMs >= 25_000L) {
@@ -587,6 +597,7 @@ internal class TransportProcessSupervisor(
                                     }
                                     TransportIpc.HEALTH -> {
                                         lastHeartbeatMs = SystemClock.elapsedRealtime()
+                                        lastSessionConnected = data.getBoolean(TransportIpc.KEY_CONNECTED, false)
                                         recordSnapshot(data)
                                     }
                                     TransportIpc.FORWARD_READY -> onReadyOnce()
