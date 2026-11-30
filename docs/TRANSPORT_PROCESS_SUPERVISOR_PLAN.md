@@ -106,7 +106,7 @@ Use Android Messenger over Binder for a small asynchronous protocol. This avoids
 Use a dedicated HandlerThread for IPC dispatch in each process. A message handler may validate fields, update an atomic lifecycle signal and enqueue work; it must not perform JSch, socket, DNS, file I/O, waits or joins. Do not block Binder pool threads.
 
 Parent-to-child messages:
-- START: protocol version, parent-instance ID, generation ID, immutable non-secret tunnel profile, and the parent callback Binder token.
+- START: protocol version, parent-instance ID, generation ID, immutable non-secret tunnel profile, the parent callback Messenger, and a separate parent-owned lifetime Binder token.
 - STOP: generation ID and a typed stop reason.
 - SNAPSHOT: optional request for one bounded current snapshot; periodic heartbeat remains the normal path.
 
@@ -121,7 +121,7 @@ Do not send raw exception messages, hostnames, usernames, keys, passwords, enrol
 
 Every message carries protocol version, parent-instance ID and generation ID. The parent ignores stale messages. The child accepts only one owner and one generation; it must never adopt a new parent or generation after its original parent has died.
 
-The parent callback Messenger Binder is also the child’s parent-death token. The child links to its death. If the parent process dies, the child begins retirement and self-terminates. A new parent process must not take over the old child.
+The parent passes a separate lifetime Binder token owned by its process; the child links to that token's death. The callback Messenger is only the event channel. Both objects die with the parent process, but keeping the lifetime token separate makes ownership explicit and independently testable. If the parent process dies, the child begins retirement and self-terminates. A new parent process must not take over the old child.
 
 Do not send network-change notifications to the child. The parent observes actual default-network changes and retires the current child. The next attempt uses the new default network.
 
