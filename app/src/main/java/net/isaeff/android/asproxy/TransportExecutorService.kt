@@ -25,7 +25,7 @@ internal object TransportIpc {
     const val INFO = 101
     const val PARENT_ATTACHED = 102
     const val IDENTITY_RESULT = 103
-    const val STOP_ACCEPTED = 104
+    const val STOP_ACCEPTED = 104 // Request accepted; Binder death, not this message, confirms exit.
     const val PARENT_DIED = 105
     const val ERROR = 199
 
@@ -33,7 +33,7 @@ internal object TransportIpc {
     const val KEY_GENERATION_ID = "generation_id"
     const val KEY_PARENT_TOKEN = "parent_token"
     const val KEY_PROCESS_NAME = "process_name"
-    const val KEY_PID = "pid"
+    const val KEY_PID = "pid" // Diagnostics only; never a process-control handle.
     const val KEY_UID = "uid"
     const val KEY_REASON = "reason"
     const val KEY_RESULT = "result"
