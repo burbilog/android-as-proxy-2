@@ -114,7 +114,7 @@ internal class OwnedSshSocket(
             }
 
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                val count = `in`.read(buffer, offset, length)
+                val count = source.read(buffer, offset, length)
                 if (count > 0) lastInputProgressNs.set(nowNs())
                 return count
             }
