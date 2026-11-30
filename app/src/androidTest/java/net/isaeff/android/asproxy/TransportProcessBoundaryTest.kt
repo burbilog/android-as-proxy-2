@@ -39,7 +39,7 @@ class TransportProcessBoundaryTest {
 
     private data class Bound(
         val boundContext: Context,
-        private val messengerRef: AtomicReference<Messenger?>
+        private val messengerRef: AtomicReference<Messenger?>,
         private val binderRef: AtomicReference<IBinder?>,
         val connection: ServiceConnection,
         val death: CountDownLatch,
@@ -97,11 +97,11 @@ class TransportProcessBoundaryTest {
             }
         }
 
-        val accepted = context.bindService(
-            Intent(context, serviceClass), connection, Context.BIND_AUTO_CREATE)
+        val accepted = bindContext.bindService(
+            Intent(bindContext, serviceClass), connection, Context.BIND_AUTO_CREATE)
         assertTrue("bindService failed for " + serviceClass.simpleName, accepted)
         if (!connected.await(10, TimeUnit.SECONDS)) {
-            runCatching { context.unbindService(connection) }
+            runCatching { bindContext.unbindService(connection) }
             throw AssertionError("Timed out binding " + serviceClass.simpleName)
         }
         failure.get()?.let {
