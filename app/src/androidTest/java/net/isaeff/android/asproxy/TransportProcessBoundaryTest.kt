@@ -187,10 +187,14 @@ class TransportProcessBoundaryTest {
 
             val activityManager =
                 context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val childPssKb = activityManager.getProcessMemoryInfo(intArrayOf(childPid))
-                .firstOrNull()?.totalPss ?: -1
-            val childImportance = activityManager.runningAppProcesses
-                ?.firstOrNull { it.pid == childPid }?.importance ?: -1
+            val childPssKb = runCatching {
+                activityManager.getProcessMemoryInfo(intArrayOf(childPid))
+                    .firstOrNull()?.totalPss
+            }.getOrNull() ?: -1
+            val childImportance = runCatching {
+                activityManager.runningAppProcesses
+                    ?.firstOrNull { it.pid == childPid }?.importance
+            }.getOrNull() ?: -1
             Log.i(
                 "AAP2-TRANSPORT-P0",
                 "BIND_MS=" + bindDurationMs +
