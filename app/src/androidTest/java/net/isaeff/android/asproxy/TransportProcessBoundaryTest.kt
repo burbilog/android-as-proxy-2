@@ -3,6 +3,7 @@ package net.isaeff.android.asproxy
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.app.ActivityManager
 import android.app.Service
 import android.os.Binder
 import android.os.Bundle
@@ -12,6 +13,8 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.Process
+import android.os.SystemClock
+import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -143,14 +146,32 @@ class TransportProcessBoundaryTest {
         val parentCallback = callback(events)
         val generation = UUID.randomUUID().toString()
         val parentToken = Binder()
+        val bindStartedMs = SystemClock.elapsedRealtime()
         val child = bind(TransportExecutorService::class.java)
+        val bindDurationMs = SystemClock.elapsedRealtime() - bindStartedMs
         try {
             child.messenger.send(command(TransportIpc.IDENTIFY, parentCallback))
             val info = await(events, TransportIpc.INFO).data
             assertEquals(context.packageName + ":transport",
                 info.getString(TransportIpc.KEY_PROCESS_NAME))
             assertEquals(context.applicationInfo.uid, info.getInt(TransportIpc.KEY_UID))
-            assertNotEquals(Process.myPid(), info.getInt(TransportIpc.KEY_PID))
+            val childPid = info.getInt(TransportIpc.KEY_PID)
+            assertNotEquals(Process.myPid(), childPid)
+
+            val activityManager =
+                context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val childPssKb = activityManager.getProcessMemoryInfo(intArrayOf(childPid))
+                .firstOrNull()?.totalPss ?: -1
+            val childImportance = activityManager.runningAppProcesses
+                ?.firstOrNull { it.pid == childPid }?.importance ?: -1
+            Log.i(
+                "AAP2-TRANSPORT-P0",
+                "BIND_MS=" + bindDurationMs +
+                    " CHILD_PID=" + childPid +
+                    " CHILD_PSS_KB=" + childPssKb +
+                    " CHILD_IMPORTANCE=" + childImportance
+            )
+            assertTrue("Could not sample child process PSS", childPssKb > 0)
 
             child.messenger.send(command(
                 TransportIpc.ATTACH_PARENT, parentCallback, generation, parentToken
