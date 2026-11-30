@@ -33,7 +33,6 @@ internal object TransportIpc {
 
     const val KEY_VERSION = "version"
     const val KEY_GENERATION_ID = "generation_id"
-    const val KEY_PARENT_TOKEN = "parent_token"
     const val KEY_PROCESS_NAME = "process_name"
     const val KEY_PID = "pid" // Diagnostics only; never a process-control handle.
     const val KEY_UID = "uid"
@@ -157,33 +156,30 @@ class TransportExecutorService : Service() {
     private fun attachParent(message: Message) {
         val data = message.data ?: Bundle()
         val nextGeneration = data.getString(TransportIpc.KEY_GENERATION_ID)
-        val token = data.getBinder(TransportIpc.KEY_PARENT_TOKEN)
+        val callback = message.replyTo
         if (nextGeneration.isNullOrBlank() ||
             nextGeneration.length > 64 ||
             !nextGeneration.matches(Regex("[A-Za-z0-9_-]+"))) {
-            send(message.replyTo, TransportIpc.ERROR) {
+            send(callback, TransportIpc.ERROR) {
                 putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
             }
             return
         }
-        if (token == null) {
-            send(message.replyTo, TransportIpc.ERROR) {
-                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_PARENT_TOKEN_MISSING)
-            }
-            return
-        }
-        if (message.replyTo == null) {
+        if (callback == null) {
             requestSelfTermination("PARENT_CALLBACK_MISSING", null, TransportIpc.STOP_ACCEPTED)
             return
         }
 
+        // The callback Messenger is also the parent-death token. Its Binder
+        // is hosted by the parent process and dies with that process.
+        val token = callback.binder
         val accepted = synchronized(lifecycleLock) {
             if (retirementRequested.get() || generationId != null || parentToken != null) {
                 false
             } else {
                 generationId = nextGeneration
                 parentToken = token
-                parentCallback = message.replyTo
+                parentCallback = callback
                 true
             }
         }
