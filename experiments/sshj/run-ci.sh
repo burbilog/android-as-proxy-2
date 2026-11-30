@@ -109,12 +109,32 @@ fi
 # Cancel one stalled channel on a healthy transport without draining
 # its peer or dropping an already established sibling.
 if timeout 60s java -cp "$cp" net.isaeff.aap2.experiment.ChannelCancelComparison \
-    "$user" 21122 21124 "$tmp"; then
+    "$user" 21122 21124 "$tmp" observe; then
   echo "QUALIFICATION_SINGLE_CANCEL status=passed"
 else
   echo "QUALIFICATION_SINGLE_CANCEL status=failed"
   rc=1
 fi
+# Keep the independent cancellation gate above strict. Separately test
+# bounded whole-generation escalation and a fresh authenticated forward.
+if timeout 60s java -cp "$cp" net.isaeff.aap2.experiment.ChannelCancelComparison \
+    "$user" 21122 21124 "$tmp" escalate; then
+  echo "QUALIFICATION_CANCEL_ESCALATION status=passed"
+else
+  echo "QUALIFICATION_CANCEL_ESCALATION status=failed"
+  rc=1
+fi
+# Repeat healthy rekey under sustained payload traffic, independently
+# of the packet-drop fixture. Any failure remains a failed gate.
+for cycle in 1 2 3; do
+  if timeout 90s java -cp "$cp" net.isaeff.aap2.experiment.BlackholeRekeyComparison \
+      "$user" 21122 21124 "$tmp" healthy; then
+    echo "QUALIFICATION_REKEY_STRESS cycle=$cycle status=passed"
+  else
+    echo "QUALIFICATION_REKEY_STRESS cycle=$cycle status=failed"
+    rc=1
+  fi
+done
 # Last test: the temporary packet-drop rules are removed by its EXIT trap.
 if bash run-blackhole.sh "$cp" "$user" "$tmp"; then
   echo "QUALIFICATION_BLACKHOLE status=passed"
