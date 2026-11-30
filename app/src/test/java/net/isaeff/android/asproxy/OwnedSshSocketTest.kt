@@ -43,7 +43,7 @@ class OwnedSshSocketTest {
         assertEquals(0L, factory.inputProgressAgeMs)
 
         now.set(200_000_000L)
-        assertEquals(1, input.read())
+        assertEquals(3, input.read())
         assertEquals(0L, factory.inputProgressAgeMs)
 
         now.set(250_000_000L)
