@@ -126,6 +126,46 @@ class SocksConnectProbeTests(unittest.TestCase):
         self.assertEqual(result['connect_reply_code'], 5)
         self.assertNotIn('payload', observed)
 
+    def test_malformed_connect_reply_is_rejected(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+
+            def peer():
+                conn, _ = listener.accept()
+                with conn:
+                    recv_exact(conn, 3)
+                    conn.sendall(b'\x05\x00')
+                    head = recv_exact(conn, 4)
+                    if head[3] == 3:
+                        size = recv_exact(conn, 1)[0]
+                        recv_exact(conn, size + 2)
+                    elif head[3] == 1:
+                        recv_exact(conn, 6)
+                    elif head[3] == 4:
+                        recv_exact(conn, 18)
+                    conn.sendall(b'\x04\x00\x00\x01\x7f\x00\x00\x01\x00\x01')
+
+            worker = threading.Thread(target=peer, daemon=True)
+            worker.start()
+            result = aap.socks_connect_probe(
+                port, 'relay.example', 2222, 'echo', 1.0)
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(result['status'], 'connect_invalid')
+            self.assertEqual(result['stage'], 'connect')
+
+    def test_payload_mismatch_is_not_end_to_end_success(self):
+        def mismatch(conn, observed):
+            payload = recv_exact(conn, len(b'AAP2-PROBE\x00') + 16)
+            conn.sendall(payload[:-1] + bytes((payload[-1] ^ 0xff,)))
+
+        result, _ = self.run_peer(
+            'relay.example', 2222, 'echo', mismatch)
+        self.assertEqual(result['status'], 'payload_mismatch')
+        self.assertEqual(result['stage'], 'payload')
+
     def test_partial_connect_reply_eof_is_not_success(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(('127.0.0.1', 0))
