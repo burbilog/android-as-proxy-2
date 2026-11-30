@@ -43,7 +43,7 @@ class Socks5ProxyServer internal constructor(
     private val dnsResolver: BoundedDnsResolver = BoundedDnsResolver.user,
     private val dnsTimeoutMs: Long = 15_000L,
     private val writeStallMs: Long = 180_000L,
-    private val nowNs: () -> Long = System::nanoTime,
+    private val nowNs: () -> Long = TransportClock::elapsedRealtimeNanos,
     private val onAcceptFailure: (() -> Unit)? = null
 ) : AutoCloseable {
     init {
@@ -687,16 +687,16 @@ class Socks5ProxyServer internal constructor(
      * not been confirmed; do not interpret it as permission to replace us.
      */
     internal fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean {
-        val deadline = System.nanoTime() + unit.toNanos(timeout)
+        val deadline = nowNs() + unit.toNanos(timeout)
         val threads = synchronized(registryLock) { listOfNotNull(acceptThread, scannerThread) }
         for (thread in threads) {
             if (!thread.isAlive) continue
-            val remaining = deadline - System.nanoTime()
+            val remaining = deadline - nowNs()
             if (remaining <= 0L) return false
             TimeUnit.NANOSECONDS.timedJoin(thread, remaining)
             if (thread.isAlive) return false
         }
-        val remaining = (deadline - System.nanoTime()).coerceAtLeast(0L)
+        val remaining = (deadline - nowNs()).coerceAtLeast(0L)
         if (!workers.awaitTermination(remaining, TimeUnit.NANOSECONDS)) return false
         return synchronized(registryLock) {
             sealed && shutdownComplete && !starting && connections.isEmpty() &&

@@ -18,7 +18,7 @@ internal class OwnedSshSocket(
     private val resolver: BoundedDnsResolver,
     private val dnsTimeoutMs: Long = 15_000L,
     private val connectTimeoutMs: Long = 30_000L,
-    private val nowNs: () -> Long = System::nanoTime,
+    private val nowNs: () -> Long = TransportClock::elapsedRealtimeNanos,
     private val newSocket: () -> Socket = { Socket() },
     private val beforeConnect: (() -> Unit)? = null,
     private val onTcpConnected: (() -> Unit)? = null

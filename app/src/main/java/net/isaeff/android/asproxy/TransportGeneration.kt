@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 internal class TransportGeneration(
     localPort: Int,
-    private val nowNs: () -> Long,
+    private val nowNs: () -> Long = TransportClock::elapsedRealtimeNanos,
     private val onCleanupStuck: (Long) -> Unit,
     private val scanMs: Long = 250L,
     private val cleanupMs: Long = 15_000L
