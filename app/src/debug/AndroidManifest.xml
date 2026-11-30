@@ -16,7 +16,7 @@
             android:enabled="true"
             android:exported="false"
             android:directBootAware="true"
-            android:process=":transport">
+            android:process="net.isaeff.android.asproxy2.transport">
             <intent-filter>
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
             </intent-filter>
