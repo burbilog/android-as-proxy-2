@@ -216,8 +216,8 @@ public final class BlackholeRekeyComparison {
         boolean healthyOnly = args.length == 5;
         int rekeys = healthyOnly ? 50 : 3;
         int exchanges = healthyOnly ? 1024 : 64;
-        int rekeyPauseMs = healthyOnly ? 100 : 0;
-        int echoPauseMs = healthyOnly ? 5 : 0;
+        int rekeyPauseMs = 100;
+        int echoPauseMs = 5;
         File dir = new File(args[3]);
         Path ready = dir.toPath().resolve("blackhole-ready");
         Path active = dir.toPath().resolve("blackhole-active");
