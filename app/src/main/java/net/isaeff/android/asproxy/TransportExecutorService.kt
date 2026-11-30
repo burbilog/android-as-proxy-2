@@ -11,6 +11,7 @@ import android.os.Messenger
 import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
+import android.util.Log
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
