@@ -97,6 +97,22 @@ else
   echo "QUALIFICATION_INLINE_OPENER status=failed"
   rc=1
 fi
+# Deterministically open a forwarded channel after REQUEST_SUCCESS but
+# before bind() returns. The stock path must reproduce the race and malformed
+# rejection; fixed-port pre-registration must keep the channel usable.
+bind_before=$(sudo wc -l "$tmp/sshd.log" | awk '{print $1}')
+if timeout 60s java -cp "$cp" net.isaeff.aap2.experiment.BindRaceComparison \
+    "$user" 21122 21125 21126 "$tmp"; then
+  if sudo tail -n "+$((bind_before + 1))" "$tmp/sshd.log" | grep -F 'Invalid open failure message'; then
+    echo "QUALIFICATION_BIND_RACE status=reproduced_and_pre_registered"
+  else
+    echo "QUALIFICATION_BIND_RACE status=missing_stock_diagnostic"
+    rc=1
+  fi
+else
+  echo "QUALIFICATION_BIND_RACE status=failed"
+  rc=1
+fi
 # Separate process: use only stock channel confirmation and physical
 # socket ownership; no custom rejection packet is involved.
 if timeout 180s java -cp "$cp" net.isaeff.aap2.experiment.TransportAbortComparison \
