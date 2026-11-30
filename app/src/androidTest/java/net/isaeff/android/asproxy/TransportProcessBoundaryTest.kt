@@ -105,7 +105,7 @@ class TransportProcessBoundaryTest {
             throw AssertionError("Timed out binding " + serviceClass.simpleName)
         }
         failure.get()?.let {
-            runCatching { context.unbindService(connection) }
+            runCatching { bindContext.unbindService(connection) }
             throw AssertionError("Could not attach Binder death recipient", it)
         }
         return Bound(
