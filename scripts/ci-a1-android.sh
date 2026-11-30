@@ -19,6 +19,13 @@ STATE=/tmp/aap2-a1-ci
 sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" init
 adb install -r app/build/outputs/apk/github/debug/app-github-debug.apk >/dev/null
 adb install -r app/build/outputs/apk/androidTest/github/debug/app-github-debug-androidTest.apk >/dev/null
+# MainActivity requests notification permission on Android 13+. Grant it on
+# the disposable CI emulator before the first Activity launch so the system
+# permission dialog cannot steal the Compose test's initial window.
+SDK_LEVEL=$(adb shell getprop ro.build.version.sdk | tr -d '\\r')
+if [ "$SDK_LEVEL" -ge 33 ]; then
+  adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
+fi
 # Android emulator 10.0.2.2 reaches runner host loopback across cold boots.
 [ "$(adb shell getprop ro.crypto.type | tr -d '\r')" = file ] ||
   { echo 'A1 Direct Boot requires an FBE emulator' >&2; exit 1; }
@@ -45,8 +52,13 @@ ABOUT_OUTPUT=$(timeout 150 adb shell am instrument -w \
   -e class "net.isaeff.android.asproxy.A1AboutUiTest#aboutIsReachableAndCloseReturnsToMainScreen" \
   "$RUNNER")
 printf '%s\n' "$ABOUT_OUTPUT"
-grep -q 'OK (1 test)' <<<"$ABOUT_OUTPUT" ||
-  { echo 'A1 beginner About navigation FAILED' >&2; exit 1; }
+if ! grep -q 'OK (1 test)' <<<"$ABOUT_OUTPUT"; then
+  echo 'A1 beginner About navigation FAILED' >&2
+  adb logcat -d -t 2000 -s AndroidRuntime:E ActivityTaskManager:E AAP2:I >&2 || true
+  adb shell dumpsys activity activities |
+    grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' >&2 || true
+  exit 1
+fi
 echo 'A1 PASS: About, source, support and back navigation before enrollment'
 TRUSTED_SHA256=$(sudo ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub -E sha256 | awk '{print $2}')
 UI_TEST=net.isaeff.android.asproxy.A1EnrollmentUiTest
@@ -324,8 +336,16 @@ run_test repeatedBindUnbindCyclesReleaseEveryChildProcess "$TRANSPORT_TEST"
 run_test blockedWorkerDoesNotPreventStopAndEmergencyWatchdog "$TRANSPORT_TEST"
 run_test childSelfTerminatesWhenItsParentLifetimeTokenDies "$TRANSPORT_TEST"
 # Emit process metrics from instrumentation; log text is diagnostic only and
-# is never used by CI as a state oracle.
-adb logcat -d -s AAP2-TRANSPORT-P0
+# is never used by CI as a state oracle. Require the measurements to be present
+# so a green process-boundary suite cannot silently omit its feasibility data.
+TRANSPORT_LOGS=$(adb logcat -d -s AAP2-TRANSPORT-P0)
+printf '%s\\n' "$TRANSPORT_LOGS"
+for marker in 'BIND_MS=' 'CHILD_PSS_KB=' 'CHILD_IMPORTANCE=' 'BLOCKED_WORKER_STOP_TO_DEATH_MS='; do
+  grep -q "$marker" <<<"$TRANSPORT_LOGS" || {
+    echo "Missing transport process measurement: $marker" >&2
+    exit 1
+  }
+done
 
 cp app/build/outputs/apk/github/debug/app-github-debug.apk /tmp/aap2-a1-v20000.apk
 AAP2_VERSION_CODE=20001 AAP2_VERSION_NAME=2.0.1-ci-upgrade \
