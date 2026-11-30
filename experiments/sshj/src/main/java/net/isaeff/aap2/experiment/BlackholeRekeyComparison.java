@@ -136,7 +136,11 @@ public final class BlackholeRekeyComparison {
             } catch (Exception e) {
                 if (!aborted.get()) {
                     failures.incrementAndGet();
-                    System.out.println("BLACKHOLE_UNEXPECTED " + e);
+                    System.out.println("BLACKHOLE_UNEXPECTED channel=" + channel.getID()
+                            + " open=" + channel.isOpen() + " eof=" + channel.isEOF()
+                            + " local_window=" + channel.getLocalWinSize()
+                            + " remote_window=" + channel.getRemoteWinSize() + " error=" + e);
+                    e.printStackTrace(System.out);
                 }
             }
         }
@@ -212,6 +216,8 @@ public final class BlackholeRekeyComparison {
         boolean healthyOnly = args.length == 5;
         int rekeys = healthyOnly ? 50 : 3;
         int exchanges = healthyOnly ? 1024 : 64;
+        int rekeyPauseMs = healthyOnly ? 100 : 0;
+        int echoPauseMs = healthyOnly ? 5 : 0;
         File dir = new File(args[3]);
         Path ready = dir.toPath().resolve("blackhole-ready");
         Path active = dir.toPath().resolve("blackhole-active");
@@ -247,16 +253,29 @@ public final class BlackholeRekeyComparison {
                 FutureTask<Void> healthy = new FutureTask<>(() -> {
                     for (int i = 0; i < rekeys; i++) {
                         ssh.rekey();
-                        if (healthyOnly) System.out.println("REKEY_COMPLETED index=" + (i + 1));
+                        if (healthyOnly) {
+                            System.out.println("REKEY_COMPLETED index=" + (i + 1));
+                            Thread.sleep(rekeyPauseMs);
+                        }
                     }
                     return null;
                 });
                 Thread healthyThread = start(healthy, "blackhole-healthy-rekey");
                 tasks.add(healthyThread);
                 try {
-                    for (int i = 1; i <= exchanges; i++) exchange(echo, i);
+                    for (int i = 1; i <= exchanges; i++) {
+                        exchange(echo, i);
+                        if (healthyOnly && i % 128 == 0)
+                            System.out.println("REKEY_ECHO_PROGRESS exchanges=" + i);
+                        if (echoPauseMs > 0) Thread.sleep(echoPauseMs);
+                    }
                 } catch (IOException | AssertionError e) {
-                    System.out.println("REKEY_HEALTHY_FAILURE echo=" + e + " rekey_done=" + healthy.isDone());
+                    System.out.println("REKEY_HEALTHY_FAILURE echo=" + e + " rekey_done=" + healthy.isDone()
+                            + " connected=" + ssh.isConnected() + " callbacks=" + handler.callbacks.get()
+                            + " failures=" + handler.failures.get());
+                    System.out.println("REKEY_TASK_STATE " + healthyThread.getState());
+                    for (StackTraceElement frame : healthyThread.getStackTrace())
+                        System.out.println("  at " + frame);
                     try { healthy.get(1, TimeUnit.SECONDS); }
                     catch (Exception rekeyError) { rekeyError.printStackTrace(System.out); }
                     throw e;
