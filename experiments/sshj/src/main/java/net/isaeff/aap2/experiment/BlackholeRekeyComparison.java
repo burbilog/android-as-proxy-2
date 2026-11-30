@@ -207,7 +207,11 @@ public final class BlackholeRekeyComparison {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) throw new IllegalArgumentException("user ssh-port remote-port fixture");
+        if (args.length != 4 && !(args.length == 5 && "healthy".equals(args[4])))
+            throw new IllegalArgumentException("user ssh-port remote-port fixture [healthy]");
+        boolean healthyOnly = args.length == 5;
+        int rekeys = healthyOnly ? 50 : 3;
+        int exchanges = healthyOnly ? 1024 : 64;
         File dir = new File(args[3]);
         Path ready = dir.toPath().resolve("blackhole-ready");
         Path active = dir.toPath().resolve("blackhole-active");
@@ -241,25 +245,46 @@ public final class BlackholeRekeyComparison {
                  Socket stopped = peer(Integer.parseInt(args[2]), 'W')) {
                 exchange(echo, 0);
                 FutureTask<Void> healthy = new FutureTask<>(() -> {
-                    for (int i = 0; i < 3; i++) ssh.rekey();
+                    for (int i = 0; i < rekeys; i++) {
+                        ssh.rekey();
+                        if (healthyOnly) System.out.println("REKEY_COMPLETED index=" + (i + 1));
+                    }
                     return null;
                 });
                 Thread healthyThread = start(healthy, "blackhole-healthy-rekey");
                 tasks.add(healthyThread);
                 try {
-                    for (int i = 1; i <= 64; i++) exchange(echo, i);
+                    for (int i = 1; i <= exchanges; i++) exchange(echo, i);
                 } catch (IOException | AssertionError e) {
                     System.out.println("REKEY_HEALTHY_FAILURE echo=" + e + " rekey_done=" + healthy.isDone());
                     try { healthy.get(1, TimeUnit.SECONDS); }
                     catch (Exception rekeyError) { rekeyError.printStackTrace(System.out); }
                     throw e;
                 }
-                healthy.get(15, TimeUnit.SECONDS);
+                healthy.get(healthyOnly ? 45 : 15, TimeUnit.SECONDS);
                 healthyThread.join(1000);
                 check(!healthyThread.isAlive(), "healthy rekey task survived");
-                exchange(echo, 65);
+                exchange(echo, exchanges + 1);
                 check(handler.failures.get() == 0, "failure in healthy control");
-                System.out.println("REKEY_HEALTHY exchanges=3 same_channel_payload=verified");
+                System.out.println("REKEY_HEALTHY rekeys=" + rekeys + " echo_exchanges=" + (exchanges + 2)
+                        + " same_channel_payload=verified");
+                if (healthyOnly) {
+                    handler.aborted.set(true);
+                    physical.close();
+                    handler.writeGate.countDown();
+                    for (Thread t : handler.workers) t.interrupt();
+                    Set<Thread> all = new HashSet<>(library);
+                    all.addAll(handler.workers);
+                    all.addAll(handler.openers);
+                    all.addAll(tasks);
+                    joinAll(all, 8);
+                    for (Integer id : handler.channels)
+                        check(ssh.getConnection().get(id) == null, "stale healthy-control channel");
+                    check(handler.failures.get() == 0, "healthy-control worker failure");
+                    ssh.close();
+                    System.out.println("REKEY_STRESS_RESULT rekeys=" + rekeys + " payload=verified retirement=verified");
+                    return;
+                }
 
                 // Host script installs exact 4-tuple DROP rules in both
                 // directions. Ready/active files contain no credentials.
