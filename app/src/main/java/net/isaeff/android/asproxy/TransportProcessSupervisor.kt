@@ -570,9 +570,12 @@ internal class TransportProcessSupervisor(
                                 val messageGeneration = data.getString(TransportIpc.KEY_GENERATION_ID)
                                 val messageParent = data.getString(TransportIpc.KEY_PARENT_INSTANCE_ID)
                                 if (data.getInt(TransportIpc.KEY_VERSION, -1) != TransportIpc.VERSION ||
-                                    (messageGeneration != null && messageGeneration != generationId) ||
-                                    (messageParent != null && messageParent != parentInstanceId)) {
-                                    requestStop(StopReason.IPC_ERROR)
+                                    messageGeneration != generationId ||
+                                    messageParent != parentInstanceId) {
+                                    failure = AttemptOutcome.Failed(
+                                        SshFailurePolicy.Action.RETRY_NETWORK, false)
+                                    if (attached) requestStop(StopReason.IPC_ERROR)
+                                    else beginDeathWait()
                                     continue
                                 }
                                 when (event.what) {
@@ -629,7 +632,8 @@ internal class TransportProcessSupervisor(
                                     TransportIpc.ERROR -> {
                                         failure = AttemptOutcome.Failed(
                                             SshFailurePolicy.Action.RETRY_NETWORK, false)
-                                        requestStop(StopReason.IPC_ERROR)
+                                        if (attached) requestStop(StopReason.IPC_ERROR)
+                                        else beginDeathWait()
                                     }
                                     TransportIpc.STOP_ACCEPTED -> {
                                         // Acceptance is not evidence of process death.

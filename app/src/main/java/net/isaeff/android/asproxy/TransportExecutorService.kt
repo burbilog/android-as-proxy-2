@@ -449,7 +449,17 @@ class TransportExecutorService : Service() {
             singleAttempt = true,
             shouldRun = { !retirementRequested.get() }
         )
-        tunnelManager = manager
+        val published = synchronized(lifecycleLock) {
+            if (retirementRequested.get()) false
+            else {
+                tunnelManager = manager
+                true
+            }
+        }
+        if (!published) {
+            finishRetirement("START_CANCELLED_BEFORE_MANAGER")
+            return
+        }
         manager.onHealthy = {
             send(parentCallback, TransportIpc.FORWARD_READY)
         }
@@ -470,9 +480,11 @@ class TransportExecutorService : Service() {
         val job = manager.start()
         if (job == null) {
             beginRetirement("EXECUTOR_START_REJECTED", replyTo, TransportIpc.STOP_ACCEPTED)
+            // No manager Job exists to deliver the normal completion callback.
+            finishRetirement("EXECUTOR_START_REJECTED")
             return
         }
-        managerJob = job
+        synchronized(lifecycleLock) { managerJob = job }
         healthJob = executorScope.launch {
             while (isActive && !retirementRequested.get() && !job.isCompleted) {
                 delay(5_000L)
@@ -642,17 +654,24 @@ class TransportExecutorService : Service() {
     }
 
     private fun beginRetirement(reason: String, replyTo: Messenger?, replyWhat: Int) {
-        if (!retirementRequested.compareAndSet(false, true)) return
-        // Allow the manager's existing 15s bounded resource retirement to run.
-        terminationDeadlineElapsedMs.set(SystemClock.elapsedRealtime() + 20_000L)
-        terminationSignal.countDown()
+        val target = synchronized(lifecycleLock) {
+            if (!retirementRequested.compareAndSet(false, true)) return
+            // Allow the manager's existing 15s bounded resource retirement to run.
+            terminationDeadlineElapsedMs.set(SystemClock.elapsedRealtime() + 20_000L)
+            terminationSignal.countDown()
+            tunnelManager to managerJob
+        }
         send(replyTo ?: parentCallback, replyWhat) { putString(TransportIpc.KEY_REASON, reason) }
-        val manager = tunnelManager
+        val manager = target.first
+        val job = target.second
         if (manager == null) {
             finishRetirement(reason)
         } else {
             manager.destroy()
-            if (managerJob?.isCompleted != false) finishRetirement(reason)
+            // A null Job means startExecutor may be between manager.start()
+            // and publishing the Job. It owns resolution of that race; the
+            // emergency deadline remains the final backstop if it never does.
+            if (job?.isCompleted == true) finishRetirement(reason)
         }
     }
 
