@@ -154,7 +154,7 @@ class SocksConnectProbeTests(unittest.TestCase):
 
     def test_invalid_target_is_rejected_before_opening_socket(self):
         for host, port, mode in (
-            ('', 22, 'echo'), ('bad host', 22, 'echo'),
+            ('', 22, 'echo'), ('bad host', 22, 'echo'), ('relay.example..', 22, 'echo'),
             ('relay.example', 0, 'echo'), ('relay.example', 22, 'invalid'),
             ('fe80::1%eth0', 22, 'echo'),
         ):
