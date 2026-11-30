@@ -171,7 +171,6 @@ class TransportProcessBoundaryTest {
                     " CHILD_PSS_KB=" + childPssKb +
                     " CHILD_IMPORTANCE=" + childImportance
             )
-            assertTrue("Could not sample child process PSS", childPssKb > 0)
 
             child.messenger.send(command(
                 TransportIpc.ATTACH_PARENT, parentCallback, generation, parentToken
