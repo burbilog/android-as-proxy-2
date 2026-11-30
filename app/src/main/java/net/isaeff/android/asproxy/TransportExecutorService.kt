@@ -80,6 +80,7 @@ internal object TransportIpc {
     const val KEY_EVENT_SEVERITY = "event_severity"
     const val KEY_EVENT_KEYS = "event_keys"
     const val KEY_EVENT_VALUES = "event_values"
+    const val KEY_EVENT_GENERATION = "event_generation"
     const val KEY_CONNECTED = "connected"
     const val KEY_AGE_MS = "age_ms"
     const val KEY_SSH_UPTIME_MS = "ssh_uptime_ms"
@@ -333,7 +334,7 @@ class TransportExecutorService : Service() {
             send(parentCallback, TransportIpc.EVENT) {
                 putString(TransportIpc.KEY_EVENT_CODE, code.name)
                 putString(TransportIpc.KEY_EVENT_SEVERITY, severity.name)
-                if (generation != null) putLong(TransportIpc.KEY_GENERATION_ID, generation)
+                if (generation != null) putLong(TransportIpc.KEY_EVENT_GENERATION, generation)
                 putStringArrayList(TransportIpc.KEY_EVENT_KEYS,
                     ArrayList(fields.map { it.key.name }))
                 putStringArrayList(TransportIpc.KEY_EVENT_VALUES,
@@ -551,6 +552,7 @@ class TransportExecutorService : Service() {
 
     private fun finishRetirement(reason: String) {
         if (!retirementFinished.compareAndSet(false, true)) return
+        retirementRequested.set(true)
         healthJob?.cancel()
         DiagnosticEvents.setForwarder(null)
         parentToken?.let { token -> runCatching { token.unlinkToDeath(parentDeathRecipient, 0) } }
