@@ -81,10 +81,14 @@ class TransportExecutorService : Service() {
         // sleeps without polling for the entire healthy lifetime, then owns
         // the bounded hard self-exit deadline after retirement is requested.
         emergencyWatchdog = Thread({
-            try {
-                terminationSignal.await()
-            } catch (_: InterruptedException) {
-                // An unexpected interrupt must not disable an active kill deadline.
+            var signalled = false
+            while (!signalled) {
+                try {
+                    terminationSignal.await()
+                    signalled = true
+                } catch (_: InterruptedException) {
+                    // An interrupt before retirement must not disable the watchdog.
+                }
             }
             while (true) {
                 val deadline = terminationDeadlineElapsedMs.get()
