@@ -306,17 +306,16 @@ assert data["target_mode"] == "ssh-banner" and data["target_port"] == 22224, dat
 ' 
 echo 'A1 PASS: reverse SOCKS CONNECT and SSH banner data-plane probe'
 
-# Exercise the disposable :transport process while the real production tunnel
-# remains owned by the main process. The child must die on STOP and on parent
-# Binder death, and it must read the already-enrolled Keystore key without
-# exporting private material.
-run_test childIsSeparateSameUidProcessAndCanReadExistingKeystoreIdentity "$TRANSPORT_TEST"
-run_test childSelfTerminatesWhenItsParentBinderDies "$TRANSPORT_TEST"
-
-
 # Test signed APK update WITHOUT ever uninstalling AAP2.
 adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-release-test'"
 wait "$TEST_PID"
+
+# Exercise the disposable :transport process after the enrollment test has
+# released its instrumentation session. The child must die on STOP and on
+# parent Binder death, and read the existing Keystore key without exporting it.
+run_test childIsSeparateSameUidProcessAndCanReadExistingKeystoreIdentity "$TRANSPORT_TEST"
+run_test childSelfTerminatesWhenItsParentBinderDies "$TRANSPORT_TEST"
+
 cp app/build/outputs/apk/github/debug/app-github-debug.apk /tmp/aap2-a1-v20000.apk
 AAP2_VERSION_CODE=20001 AAP2_VERSION_NAME=2.0.1-ci-upgrade \
   ./gradlew --no-daemon :app:assembleGithubDebug
