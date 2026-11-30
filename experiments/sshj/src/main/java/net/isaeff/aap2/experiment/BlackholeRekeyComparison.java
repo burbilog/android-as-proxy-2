@@ -255,8 +255,13 @@ public final class BlackholeRekeyComparison {
                         ssh.rekey();
                         if (healthyOnly) {
                             System.out.println("REKEY_COMPLETED index=" + (i + 1));
-                            Thread.sleep(rekeyPauseMs);
+                        } else {
+                            System.out.println("REKEY_PREFLIGHT_COMPLETED index=" + (i + 1));
                         }
+                        // Pace the blackhole preflight exactly like the
+                        // independent healthy stress; back-to-back rekeys
+                        // can interfere with the concurrent channel probe.
+                        Thread.sleep(rekeyPauseMs);
                     }
                     return null;
                 });
