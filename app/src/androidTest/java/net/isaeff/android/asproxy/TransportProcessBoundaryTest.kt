@@ -248,9 +248,18 @@ class TransportProcessBoundaryTest {
             child.messenger.send(command(
                 TransportIpc.CHECK_EXISTING_IDENTITY, parentCallback, generation
             ))
-            val identity = await(events, TransportIpc.IDENTITY_RESULT).data
+            assertEquals(
+                generation,
+                await(events, TransportIpc.IDENTITY_CHECK_STARTED, 10).data
+                    .getString(TransportIpc.KEY_GENERATION_ID)
+            )
+            val identity = await(events, TransportIpc.IDENTITY_RESULT, 20).data
             assertEquals(TransportIpc.RESULT_OK,
                 identity.getString(TransportIpc.KEY_RESULT))
+            assertTrue(
+                "Keystore check duration was not reported",
+                identity.getLong(TransportIpc.KEY_DURATION_MS, -1) >= 0
+            )
             assertEquals(sha256(requireNotNull(expectedKey)),
                 identity.getString(TransportIpc.KEY_PUBLIC_KEY_SHA256))
 
