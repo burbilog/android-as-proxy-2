@@ -135,7 +135,6 @@ class Socks5ProxyServerTest {
                 awaitCondition { proxy.admittedConnections == 1 }
                 Socket("127.0.0.1", proxy.boundPort).use { excess ->
                     excess.soTimeout = 2_000
-                    excess.getOutputStream().write(byteArrayOf(5, 1, 0))
                     assertEof(excess)
                 }
                 awaitCondition { proxy.rejectedConnections == 1L }
