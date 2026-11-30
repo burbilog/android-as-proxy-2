@@ -316,7 +316,7 @@ class TransportProcessBoundaryTest {
                 child.death.await(10, TimeUnit.SECONDS)
             )
         } finally {
-            runCatching { context.unbindService(child.connection) }
+            unbindAndAwaitReboundDeath(child)
         }
     }
 
