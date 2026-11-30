@@ -170,7 +170,7 @@ class TransportProcessBoundaryTest {
 
             child.messenger.send(command(TransportIpc.STOP, parentCallback, generation))
             assertEquals("STOP_REQUESTED",
-                await(events, TransportIpc.STOP_ACK).data
+                await(events, TransportIpc.STOP_ACCEPTED).data
                     .getString(TransportIpc.KEY_REASON))
             assertTrue("Child Binder did not die after self-termination",
                 child.death.await(10, TimeUnit.SECONDS))
