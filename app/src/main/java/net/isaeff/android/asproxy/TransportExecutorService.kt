@@ -12,6 +12,7 @@ import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -59,6 +60,7 @@ class TransportExecutorService : Service() {
     private val retirementRequested = AtomicBoolean(false)
     private val identityCheckStarted = AtomicBoolean(false)
     private val terminationDeadlineElapsedMs = AtomicLong(0)
+    private val terminationSignal = CountDownLatch(1)
     private val lifecycleLock = Any()
 
     private lateinit var ipcThread: HandlerThread
@@ -75,19 +77,27 @@ class TransportExecutorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        // Pre-started independently of the IPC and transport workers. Once
-        // retirement is requested, this thread owns the hard self-exit deadline.
+        // Pre-started independently of the IPC and transport workers. It
+        // sleeps without polling for the entire healthy lifetime, then owns
+        // the bounded hard self-exit deadline after retirement is requested.
         emergencyWatchdog = Thread({
-            while (!Thread.currentThread().isInterrupted) {
+            try {
+                terminationSignal.await()
+            } catch (_: InterruptedException) {
+                // An unexpected interrupt must not disable an active kill deadline.
+            }
+            while (true) {
                 val deadline = terminationDeadlineElapsedMs.get()
-                if (deadline != 0L && SystemClock.elapsedRealtime() >= deadline) {
+                if (deadline == 0L) return@Thread
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0) {
                     Process.killProcess(Process.myPid())
                     return@Thread
                 }
                 try {
-                    Thread.sleep(50)
+                    Thread.sleep(remaining)
                 } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
+                    // Recheck the elapsed-realtime deadline; never abandon retirement.
                 }
             }
         }, "AAP2-transport-emergency-watchdog").apply {
@@ -275,6 +285,7 @@ class TransportExecutorService : Service() {
         // The watchdog already exists, so retirement does not depend on
         // allocating or scheduling another thread after resources are stuck.
         terminationDeadlineElapsedMs.set(SystemClock.elapsedRealtime() + 300)
+        terminationSignal.countDown()
         send(replyTo ?: parentCallback, replyWhat) {
             putString(TransportIpc.KEY_REASON, reason)
             generationId?.let { putString(TransportIpc.KEY_GENERATION_ID, it) }
