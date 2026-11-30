@@ -43,15 +43,27 @@ internal object DiagnosticEvents {
         TERM_GENERATION_SHUTDOWN, TERM_INTERNAL_ERROR, TERM_WORKER_REJECTED
     }
     data class Field private constructor(val key: Key, val value: String) {
+        internal fun wireValue(): String = value
         companion object {
             fun number(key: Key, value: Number) = Field(key, value.toString())
             fun flag(key: Key, value: Boolean) = Field(key, value.toString())
             fun symbol(key: Key, value: Enum<*>) = Field(key, value.name)
+            internal fun fromWire(keyName: String, value: String): Field? {
+                if (value.length > 64 || value.any { it.isISOControl() }) return null
+                val key = runCatching { Key.valueOf(keyName) }.getOrNull() ?: return null
+                return Field(key, value)
+            }
         }
     }
 
     private data class State(val history: DiagnosticHistory, val run: String, val startedMs: Long)
     @Volatile private var state: State? = null
+    @Volatile private var forwarder: ((Code, Long?, Severity, List<Field>) -> Unit)? = null
+
+    /** The :transport process forwards typed events; it never opens the history writer. */
+    fun setForwarder(value: ((Code, Long?, Severity, List<Field>) -> Unit)?) {
+        forwarder = value
+    }
 
     @Synchronized
     fun initialize(context: Context) {
@@ -71,8 +83,14 @@ internal object DiagnosticEvents {
 
     fun event(code: Code, generation: Long? = null, severity: Severity = Severity.INFO,
               vararg fields: Field) {
-        // JVM tests of transport primitives do not initialize Android logging.
-        val current = state ?: return
+        // The child process has no history writer. Forward typed events to the
+        // parent, which remains the single diagnostics disk writer.
+        val current = state
+        if (current == null) {
+            try { forwarder?.invoke(code, generation, severity, fields.toList()) }
+            catch (_: RuntimeException) { }
+            return
+        }
         val elapsed = SystemClock.elapsedRealtime()
         val stamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
             .apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date())

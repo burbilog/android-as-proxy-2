@@ -38,17 +38,25 @@ internal class KeystoreSshTunnelManager(
     private val profile: DirectBootTunnelProfile.Config,
     private val localPort: Int,
     private val connectSession: (Session) -> Unit = { it.connect(30_000) },
+    private val singleAttempt: Boolean = false,
     private val shouldRun: () -> Boolean = { true }
 ) {
     private val context = context.applicationContext
     var onProblem: ((ConnectionIssueStore.Reason) -> Unit)? = null
     var onHealthy: (() -> Unit)? = null
+    var onAttemptFailed: ((SshFailurePolicy.Action, TransportGeneration.Phase, Boolean) -> Unit)? = null
+    var onCleanupStuck: ((Long) -> Unit)? = null
+
+    @Volatile private var currentSession: Session? = null
+    @Volatile private var lastSnapshot: TransportGeneration.Snapshot? = null
+    fun snapshot(): TransportGeneration.Snapshot? = generation?.snapshot() ?: lastSnapshot
+    fun isSessionConnected(): Boolean = currentSession?.isConnected == true
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val lifecycleLock = Any()
     @Volatile private var destroyed = false
     private var job: Job? = null
-    private var generation: TransportGeneration? = null
+    @Volatile private var generation: TransportGeneration? = null
     private val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
     private val networkAvailable = Channel<Unit>(Channel.CONFLATED)
     private var defaultNetwork: Network? = null
@@ -89,18 +97,16 @@ internal class KeystoreSshTunnelManager(
             }
         }
 
-    fun start() {
+    fun start(): Job? {
         val created = synchronized(lifecycleLock) {
-            if (destroyed || job != null) return
+            if (destroyed || job != null) return job
             scope.launch(start = CoroutineStart.LAZY) {
-                // Cancellation while waiting for the gate cannot start a
-                // generation; cancellation after acquiring it runs finally.
                 val waitingSince = SystemClock.elapsedRealtime()
                 var reportedWaiting = false
                 while (!processGate.tryLock()) {
                     if (!reportedWaiting && SystemClock.elapsedRealtime() - waitingSince >= 15_000L) {
                         reportedWaiting = true
-                        publishWhileRunning {
+                        if (!singleAttempt) publishWhileRunning {
                             ConnectionStateHolder.setState(ConnectionState.RETRYING)
                             onProblem?.invoke(ConnectionIssueStore.Reason.CLEANUP_STUCK)
                         }
@@ -109,8 +115,10 @@ internal class KeystoreSshTunnelManager(
                 }
                 try {
                     coroutineContext.ensureActive()
-                    LiveTransportDiagnostics.supervisorStarted()
-                    try { runLoop() } finally { LiveTransportDiagnostics.supervisorStopped() }
+                    if (!singleAttempt) {
+                        LiveTransportDiagnostics.supervisorStarted()
+                        try { runLoop() } finally { LiveTransportDiagnostics.supervisorStopped() }
+                    } else runLoop()
                 } finally {
                     processGate.unlock()
                 }
@@ -118,16 +126,19 @@ internal class KeystoreSshTunnelManager(
         }
         created.invokeOnCompletion { scope.cancel() }
         created.start()
+        return created
     }
 
     private suspend fun runLoop() {
         if (destroyed || !shouldRun()) return
         var registered = false
-        try {
-            connectivityManager?.registerDefaultNetworkCallback(networkCallback)
-            registered = connectivityManager != null
-        } catch (e: RuntimeException) {
-            Log.w("AAP2-P0", "BOOT_NETWORK_CALLBACK_UNAVAILABLE " + e.javaClass.simpleName)
+        if (!singleAttempt) {
+            try {
+                connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+                registered = connectivityManager != null
+            } catch (e: RuntimeException) {
+                Log.w("AAP2-P0", "BOOT_NETWORK_CALLBACK_UNAVAILABLE " + e.javaClass.simpleName)
+            }
         }
 
         try {
@@ -140,16 +151,21 @@ internal class KeystoreSshTunnelManager(
                 currentCoroutineContext().ensureActive()
                 val gen = TransportGeneration(localPort, SystemClock::elapsedRealtimeNanos,
                     onCleanupStuck = { id ->
-                        publishWhileRunning {
-                            if (generation?.id == id) {
-                                ConnectionStateHolder.setState(ConnectionState.RETRYING)
-                                onProblem?.invoke(ConnectionIssueStore.Reason.CLEANUP_STUCK)
+                        if (singleAttempt) {
+                            DiagnosticEvents.event(Code.GENERATION_SHUTDOWN_TIMEOUT, id, Severity.ERROR)
+                            onCleanupStuck?.invoke(id)
+                        } else {
+                            publishWhileRunning {
+                                if (generation?.id == id) {
+                                    ConnectionStateHolder.setState(ConnectionState.RETRYING)
+                                    onProblem?.invoke(ConnectionIssueStore.Reason.CLEANUP_STUCK)
+                                }
                             }
+                            AAPLog.append("GENERATION_SHUTDOWN_TIMEOUT id=$id")
                         }
-                        AAPLog.append("GENERATION_SHUTDOWN_TIMEOUT id=$id")
                     })
                 gen.startWatchdog()
-                LiveTransportDiagnostics.started(gen)
+                if (!singleAttempt) LiveTransportDiagnostics.started(gen)
                 var next: Session? = null
                 var hourlyRetry = false
                 var retryAction: SshFailurePolicy.Action? = null
@@ -171,6 +187,7 @@ internal class KeystoreSshTunnelManager(
                     jsch.addIdentity(sshIdentity, null)
                     val attempt = jsch.getSession(profile.username, profile.host, profile.sshPort)
                     next = attempt
+                    currentSession = attempt
                     attempt.setSocketFactory(gen.transport)
                     attempt.setThreadFactory(gen.threads)
                     VerifiedSshHostKey.configurePinnedHostKey(attempt, profile.verifiedHostKey)
@@ -232,7 +249,7 @@ internal class KeystoreSshTunnelManager(
                         SshFailurePolicy.Action.RETRY_NETWORK
                     else SshFailurePolicy.classify(
                         e.javaClass.simpleName, e.message, e is JSchException, rejected)
-                    val action = retrySequence.next(classified)
+                    val action = if (singleAttempt) classified else retrySequence.next(classified)
                     retryAction = action
                     val phase = gen.failurePhase
                     val code = when (phase) {
@@ -245,7 +262,10 @@ internal class KeystoreSshTunnelManager(
                         Field.symbol(Key.FAILURE, DiagnosticEvents.classifyFailure(e)),
                         Field.symbol(Key.RETRY_ACTION, action),
                         Field.number(Key.DURATION_MS, gen.snapshot().ageMs))
-                    when (action) {
+                    if (singleAttempt) {
+                        // Retry sequencing and durable issue state belong to the parent process.
+                        onAttemptFailed?.invoke(classified, phase, loadingIdentity)
+                    } else when (action) {
                         SshFailurePolicy.Action.RETRY_HOST_IDENTITY_HOURLY,
                         SshFailurePolicy.Action.RETRY_LOCAL_HOURLY,
                         SshFailurePolicy.Action.RETRY_AUTH_HOURLY -> {
@@ -274,7 +294,9 @@ internal class KeystoreSshTunnelManager(
                     gen.requestStop(TransportGeneration.StopReason.ATTEMPT_ENDED)
                     publishWhileRunning { ConnectionStateHolder.setState(ConnectionState.RETRYING) }
                     gen.retire(next, profile.remotePort)
-                    LiveTransportDiagnostics.retired(gen)
+                    lastSnapshot = gen.snapshot()
+                    currentSession = null
+                    if (!singleAttempt) LiveTransportDiagnostics.retired(gen)
                     totalRx += gen.proxy.bytesFromInternet
                     totalTx += gen.proxy.bytesToInternet
                     synchronized(lifecycleLock) {
@@ -282,7 +304,7 @@ internal class KeystoreSshTunnelManager(
                         if (!destroyed) ConnectionStateHolder.setTrafficBytes(totalRx, totalTx)
                     }
                 }
-                if (destroyed || !shouldRun()) break
+                if (singleAttempt || destroyed || !shouldRun()) break
                 currentCoroutineContext().ensureActive()
                 if (hourlyRetry) {
                     // Network notifications never shorten a security retry.

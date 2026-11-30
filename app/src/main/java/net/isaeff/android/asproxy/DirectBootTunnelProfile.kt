@@ -83,6 +83,8 @@ internal object DirectBootTunnelProfile {
         }
     }
 
+    internal fun validateConfig(config: Config) = validate(config)
+
     private fun validate(config: Config) {
         require(config.host.isNotBlank() && config.host.length <= 253 &&
             config.host.none { it.isWhitespace() || it == '/' }) { "Invalid SSH host" }
