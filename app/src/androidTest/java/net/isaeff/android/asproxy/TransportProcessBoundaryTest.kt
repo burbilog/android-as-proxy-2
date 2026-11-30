@@ -20,7 +20,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.security.MessageDigest
@@ -168,7 +167,7 @@ class TransportProcessBoundaryTest {
         val expectedKey = runCatching {
             AndroidKeystoreIdentity.getExisting(context).getPublicKeyBlob()
         }.getOrNull()
-        assumeTrue("This test requires an already enrolled device identity", expectedKey != null)
+        assertTrue("A1 transport test requires an already enrolled identity", expectedKey != null)
 
         val events = LinkedBlockingQueue<Event>()
         val parentCallback = callback(events)
