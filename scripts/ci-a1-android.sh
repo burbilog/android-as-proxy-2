@@ -482,6 +482,28 @@ await_replacement_payload() {
   return 1
 }
 
+read_process_metrics() {
+  local pid="$1" output
+  output=$(timeout 5 adb shell -T "p=/proc/$pid; test -r \"\$p/status\" || exit 1; rss=\$(awk '\$1 == \"VmRSS:\" {print \$2}' \"\$p/status\"); threads=\$(awk '\$1 == \"Threads:\" {print \$2}' \"\$p/status\"); fds=\$(ls \"\$p/fd\" 2>/dev/null | wc -l); printf '%s,%s,%s\n' \"\$rss\" \"\$threads\" \"\$fds\"") || return 1
+  output=$(tr -d '\r ' <<<"$output")
+  [[ "$output" =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] || {
+    echo "A1 invalid /proc metrics for PID $pid: $output" >&2
+    return 1
+  }
+  printf '%s' "$output"
+}
+
+sample_transport_resources() {
+  local cycle="$1" child="$2" parent_metrics child_metrics
+  assert_parent_unchanged || return 1
+  parent_metrics=$(read_process_metrics "$PARENT_PID") || return 1
+  child_metrics=$(read_process_metrics "$child") || return 1
+  [ "$(process_pid "$PKG.transport")" = "$child" ] || return 1
+  assert_parent_unchanged || return 1
+  printf '%s,%s,%s,%s,%s\n' "$cycle" "$PARENT_PID" \
+    "$parent_metrics" "$child" "$child_metrics" >> "$METRICS_FILE"
+}
+
 # API 30 SELinux rejects a run-as shell signalling the app even with the
 # same UID. Use root adb ONLY on the disposable, debuggable emulator.
 # Do not change SELinux, application privileges, or the production watchdog.
@@ -498,8 +520,29 @@ timeout 30 adb wait-for-device
 assert_parent_unchanged
 payload_ok
 
+# Measure the main-process watchdog and each fresh executor while exercising
+# repeated real process death. VmRSS is observational (shared pages/JIT vary);
+# threads and FDs have conservative growth tripwires, not memory-budget claims.
+CHURN_CYCLES=\${AAP2_TRANSPORT_CHURN_CYCLES:-25}
+[[ "$CHURN_CYCLES" =~ ^[0-9]+$ ]] && [ "$CHURN_CYCLES" -ge 1 ] &&
+  [ "$CHURN_CYCLES" -le 1000 ] || {
+    echo "Invalid AAP2_TRANSPORT_CHURN_CYCLES=$CHURN_CYCLES" >&2
+    exit 2
+  }
+METRICS_FILE="/tmp/aap2-transport-churn-\${SDK_LEVEL}.csv"
+METRICS_SUMMARY="/tmp/aap2-transport-churn-\${SDK_LEVEL}.summary"
+printf 'cycle,parent_pid,parent_rss_kb,parent_threads,parent_fds,child_pid,child_rss_kb,child_threads,child_fds\n' > "$METRICS_FILE"
+BASE_CHILD=$(process_pid "$PKG.transport")
+single_pid "$BASE_CHILD"
+payload_ok
+sample_transport_resources 0 "$BASE_CHILD" || {
+  echo 'A1 could not capture baseline process resources' >&2
+  fault_evidence
+  exit 1
+}
+
 # Kill only the exact current transport child, never the package or parent.
-for cycle in 1 2 3; do
+for cycle in $(seq 1 "$CHURN_CYCLES"); do
   OLD_CHILD=$(process_pid "$PKG.transport")
   single_pid "$OLD_CHILD"
   assert_parent_unchanged
@@ -516,8 +559,50 @@ for cycle in 1 2 3; do
     fault_evidence
     exit 1
   fi
-  echo "A1 PASS: live transport SIGKILL cycle=$cycle recovery_seconds=$((SECONDS - STARTED))"
+  NEW_CHILD=$(process_pid "$PKG.transport")
+  single_pid "$NEW_CHILD"
+  [ "$NEW_CHILD" != "$OLD_CHILD" ]
+  sleep 1
+  sample_transport_resources "$cycle" "$NEW_CHILD" || {
+    echo "A1 resource sampling failed after replacement cycle=$cycle" >&2
+    fault_evidence
+    exit 1
+  }
+  echo "A1 PASS: live transport SIGKILL cycle=$cycle/$CHURN_CYCLES recovery_seconds=$((SECONDS - STARTED))"
 done
+
+# Summarize high-water marks relative to the warmed-up baseline. RSS deltas
+# are reported for trend analysis; thread/FD growth beyond these tolerances
+# fails the run and leaves the per-generation CSV as an artifact.
+if ! awk -F, '
+NR == 2 {
+  base_pr=$3; base_pt=$4; base_pf=$5
+  base_cr=$7; base_ct=$8; base_cf=$9
+  max_pr=$3; max_pt=$4; max_pf=$5
+  max_cr=$7; max_ct=$8; max_cf=$9
+  next
+}
+NR > 2 {
+  if ($3 > max_pr) max_pr=$3
+  if ($4 > max_pt) max_pt=$4
+  if ($5 > max_pf) max_pf=$5
+  if ($7 > max_cr) max_cr=$7
+  if ($8 > max_ct) max_ct=$8
+  if ($9 > max_cf) max_cf=$9
+}
+END {
+  printf "A1 CHURN SUMMARY cycles=%d parent_rss_kb=%d->%d parent_threads=%d->max%d parent_fds=%d->max%d child_rss_kb=%d->max%d child_threads=%d->max%d child_fds=%d->max%d\n",
+    NR-2, base_pr, max_pr, base_pt, max_pt, base_pf, max_pf,
+    base_cr, max_cr, base_ct, max_ct, base_cf, max_cf
+  if (NR < 3 || max_pt > base_pt+8 || max_pf > base_pf+24 ||
+      max_ct > base_ct+8 || max_cf > base_cf+24) exit 1
+}' "$METRICS_FILE" | tee "$METRICS_SUMMARY"; then
+  echo 'A1 transport churn resource high-water limit exceeded' >&2
+  cat "$METRICS_FILE" >&2
+  fault_evidence
+  exit 1
+fi
+echo "A1 PASS: $CHURN_CYCLES child replacements with bounded parent/child thread and FD high-water marks"
 timeout 30 adb unroot
 timeout 30 adb wait-for-device
 [ "$(adb shell id -u | tr -d '\r')" = 2000 ]

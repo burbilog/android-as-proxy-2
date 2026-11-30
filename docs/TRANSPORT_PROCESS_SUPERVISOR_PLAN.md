@@ -474,7 +474,12 @@ Use existing RC3 workload fixtures and add cases for:
 - blackhole without TCP RST;
 - one-way network loss and gateway restart;
 - half-close through real OpenSSH reverse forwarding;
-- 100+ child replacement cycles and a multi-hour/24-hour unattended soak.
+- 25 child SIGKILL/replacement cycles on every PR E2E run; 100 cycles on explicit
+  workflow dispatch, with per-generation parent/child VmRSS, thread and FD
+  measurements retained as CI artifacts. Thread/FD high-water tripwires are
+  deliberately conservative; RSS is recorded, not hard-gated until physical
+  device baselines establish realistic variance.
+- A separate multi-hour/24-hour unattended soak remains outstanding.
 
 Physical tests on both Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14:
 - Direct Boot before unlock;

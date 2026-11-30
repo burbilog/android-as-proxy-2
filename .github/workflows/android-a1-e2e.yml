@@ -26,7 +26,7 @@ jobs:
       matrix:
         api-level: ['30', '34']
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - name: Checkout A1 Android app
         uses: actions/checkout@v4
@@ -68,6 +68,8 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           AAP2_A1_DISPOSABLE: YES
+          # Full 100-cycle churn soak is manual; PR CI stays bounded at 25 cycles.
+          AAP2_TRANSPORT_CHURN_CYCLES: ${{ github.event_name == 'workflow_dispatch' && '100' || '25' }}
         with:
           api-level: ${{ matrix.api-level }}
           target: google_apis
@@ -77,3 +79,12 @@ jobs:
           emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim
           emulator-boot-timeout: 480
           script: bash scripts/ci-a1-android.sh
+      - name: Upload transport churn resource metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: transport-churn-api-${{ matrix.api-level }}
+          path: |
+            /tmp/aap2-transport-churn-${{ matrix.api-level }}.csv
+            /tmp/aap2-transport-churn-${{ matrix.api-level }}.summary
+          if-no-files-found: ignore
