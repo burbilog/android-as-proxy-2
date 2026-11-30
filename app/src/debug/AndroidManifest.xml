@@ -13,6 +13,15 @@
             </intent-filter>
         </receiver>
 
+        <!-- Test-only parent lifetime-token owner; absent from release APKs. -->
+        <service
+            android:name=".TransportParentTokenTestService"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="false"
+            android:process="net.isaeff.android.asproxy2.transporttestparent"
+            android:stopWithTask="false" />
+
         <!-- Debug-only proof: real cold boot before the first unlock. -->
         <receiver
             android:name=".P0DirectBootReceiver"
