@@ -265,6 +265,10 @@ class TransportProcessBoundaryTest {
             )
             assertEquals(sha256(requireNotNull(expectedKey)),
                 identity.getString(TransportIpc.KEY_PUBLIC_KEY_SHA256))
+            assertTrue(
+                "Child process could not sign with the existing Keystore private key",
+                identity.getInt(TransportIpc.KEY_SIGNATURE_SIZE, 0) > 0
+            )
 
             child.messenger.send(command(TransportIpc.STOP, parentCallback, generation))
             assertEquals("STOP_REQUESTED",
@@ -405,11 +409,59 @@ class TransportProcessBoundaryTest {
     }
 
     @Test
-    fun childSelfTerminatesAfterItsLastBindingIsReleased() {
+    fun repeatedBindUnbindCyclesReleaseEveryChildProcess() {
+        repeat(10) { cycle ->
+            val child = bind(TransportExecutorService::class.java)
+            unbindAndAwaitReboundDeath(child)
+            assertTrue(
+                "Child process survived unbind/onDestroy at cycle " + cycle,
+                child.death.await(5, TimeUnit.SECONDS)
+            )
+        }
+    }
+
+    @Test
+    fun blockedWorkerDoesNotPreventStopAndEmergencyWatchdog() {
+        val events = LinkedBlockingQueue<Event>()
+        val parentCallback = callback(events)
+        val parentToken = Binder()
+        val generation = UUID.randomUUID().toString()
         val child = bind(TransportExecutorService::class.java)
-        context.unbindService(child.connection)
-        assertTrue("Child process survived unbind/onDestroy",
-            child.death.await(10, TimeUnit.SECONDS))
+        try {
+            child.messenger.send(
+                command(TransportIpc.ATTACH_PARENT, parentCallback, generation, parentToken)
+            )
+            await(events, TransportIpc.PARENT_ATTACHED)
+
+            child.messenger.send(
+                command(TransportIpc.TEST_BLOCK_WORKER, parentCallback, generation)
+            )
+            await(events, TransportIpc.TEST_WORKER_BLOCKED)
+
+            // A worker is now permanently blocked. IPC and the parent callback
+            // must remain responsive so STOP can still reach the watchdog.
+            child.messenger.send(command(TransportIpc.IDENTIFY, parentCallback))
+            assertEquals(
+                context.packageName + ".transport",
+                await(events, TransportIpc.INFO).data
+                    .getString(TransportIpc.KEY_PROCESS_NAME)
+            )
+
+            val stopStartedMs = SystemClock.elapsedRealtime()
+            child.messenger.send(command(TransportIpc.STOP, parentCallback, generation))
+            await(events, TransportIpc.STOP_ACCEPTED)
+            assertTrue(
+                "Emergency watchdog did not kill child with a blocked worker",
+                child.death.await(5, TimeUnit.SECONDS)
+            )
+            Log.i(
+                "AAP2-TRANSPORT-P0",
+                "BLOCKED_WORKER_STOP_TO_DEATH_MS=" +
+                    (SystemClock.elapsedRealtime() - stopStartedMs)
+            )
+        } finally {
+            unbindAndAwaitReboundDeath(child)
+        }
     }
 
     @Test
