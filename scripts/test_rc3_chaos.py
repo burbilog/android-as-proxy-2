@@ -78,6 +78,23 @@ class TargetTests(unittest.TestCase):
                 chaos.exact(b, 2)
 
 
+class CapacityTests(unittest.TestCase):
+    def test_held_eof_is_not_capacity(self):
+        a, b = socket.socketpair()
+        with a, b:
+            chaos.assert_held_quiet([a])
+            b.shutdown(socket.SHUT_WR)
+            with self.assertRaises(ValueError):
+                chaos.assert_held_quiet([a])
+
+    def test_held_unsolicited_data_is_not_capacity(self):
+        a, b = socket.socketpair()
+        with a, b:
+            b.sendall(b"x")
+            with self.assertRaises(ValueError):
+                chaos.assert_held_quiet([a])
+
+
 class ClosureTests(unittest.TestCase):
     def test_all_old_sockets_must_close(self):
         with contextlib.ExitStack() as stack:
