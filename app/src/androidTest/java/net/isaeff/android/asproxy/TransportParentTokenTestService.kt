@@ -13,7 +13,7 @@ import android.os.Process
 import android.os.RemoteException
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Test-APK process used to host a parent Messenger Binder that can die independently. */
+/** Test-APK process hosting a lifetime token that can die independently of the event callback. */
 internal object TransportParentTokenTestIpc {
     const val REGISTER_OBSERVER = 1
     const val OBSERVER_REGISTERED = 2
@@ -43,9 +43,6 @@ class TransportParentTokenTestService : Service() {
                             putBinder(TransportIpc.KEY_PARENT_TOKEN, lifetimeToken)
                         }
                     )
-                }
-                TransportIpc.PARENT_ATTACHED -> {
-                    send(observer, message.what, Bundle(message.data))
                 }
                 TransportParentTokenTestIpc.KILL_SELF -> terminate(message.replyTo)
             }
