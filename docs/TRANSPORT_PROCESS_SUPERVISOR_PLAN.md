@@ -329,6 +329,7 @@ Verified in that run:
 - child exits after STOP, last-binding release and death of a separate parent lifetime token;
 - the parent event callback remains alive when the independent lifetime-token process dies;
 - the existing-key Direct Boot probe successfully signs before first user unlock;
+- Aap2Application gates DiagnosticEvents.initialize() through AndroidProcessIdentity.isMainProcess(); the child and debug lifetime-token process therefore do not start another DiagnosticHistory writer;
 - the complete A1 enrollment / real OpenSSH / reverse SOCKS / update / targeted server restart / pre-unlock / revoke scenario remains green.
 
 One Android 11 emulator observation from run 46457318380:
@@ -344,7 +345,7 @@ Still required before Phase 2 exit:
 - verify the new blocked-worker / emergency-watchdog test;
 - verify repeated bind/unbind cleanup and private-key signing in the child process;
 - test on Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including PSS, importance, Binder death/rebind timing and Direct Boot;
-- review process-global application initialization and confirm that only the parent owns the DiagnosticHistory writer.
+- confirm on both target devices that no vendor-specific process/application initialization changes the single-writer behavior.
 
 No SSH or SOCKS implementation has been moved into the child. This remains a feasibility spike.
 ### Phase 3 — Split supervisor from executor
