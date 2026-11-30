@@ -414,7 +414,7 @@ class TransportProcessBoundaryTest {
     }
 
     @Test
-    fun childSelfTerminatesWhenItsParentBinderDies() {
+    fun childSelfTerminatesWhenItsParentLifetimeTokenDies() {
         val events = LinkedBlockingQueue<Event>()
         val testObserver = callback(events)
         val generation = UUID.randomUUID().toString()
@@ -429,14 +429,13 @@ class TransportProcessBoundaryTest {
             val observerRegistered =
                 await(events, TransportParentTokenTestIpc.OBSERVER_REGISTERED)
 
-            // The event Messenger and lifetime Binder are separate objects,
-            // both hosted by the independently killable parent test process.
+            // The lifetime token is hosted by the killable fixture process;
+            // the event callback remains in this instrumentation process.
             val parentToken = requireNotNull(
                 observerRegistered.data.getBinder(TransportIpc.KEY_PARENT_TOKEN)
             )
-            val parentCallback = Messenger(parent.binder)
             child.messenger.send(
-                command(TransportIpc.ATTACH_PARENT, parentCallback, generation, parentToken)
+                command(TransportIpc.ATTACH_PARENT, testObserver, generation, parentToken)
             )
             assertEquals(
                 generation,
@@ -450,9 +449,13 @@ class TransportProcessBoundaryTest {
                 }
             )
             await(events, TransportParentTokenTestIpc.KILL_ACK)
-            assertTrue("Parent Binder did not die",
+            assertTrue("Parent lifetime-token process did not die",
                 parent.death.await(5, TimeUnit.SECONDS))
-            assertTrue("Child did not self-terminate after parent Binder death",
+            assertTrue(
+                "Event callback must remain alive when only the lifetime-token process dies",
+                testObserver.binder.isBinderAlive
+            )
+            assertTrue("Child did not self-terminate after parent lifetime-token death",
                 child.death.await(10, TimeUnit.SECONDS))
         } finally {
             runCatching { context.unbindService(child.connection) }
