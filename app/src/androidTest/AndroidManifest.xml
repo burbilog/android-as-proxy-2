@@ -7,7 +7,7 @@
             android:directBootAware="true"
             android:enabled="true"
             android:exported="false"
-            android:process=":transport-test-parent"
+            android:process="net.isaeff.android.asproxy2.test.transporttestparent"
             android:stopWithTask="false" />
     </application>
 </manifest>
