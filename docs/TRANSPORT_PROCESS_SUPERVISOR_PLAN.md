@@ -151,7 +151,7 @@ Only the parent chooses a new generation and retry time. The child never reconne
 
 ### 3.6. Process death and hard-stop policy
 
-The child must contain a small emergency watchdog thread that is independent of the SSH executor and its blocking calls. It observes atomic stop/deadline signals and uses SystemClock.elapsedRealtimeNanos().
+The child must contain a small emergency watchdog thread that is independent of the SSH executor and its blocking calls. It observes atomic stop/deadline signals and uses SystemClock.elapsedRealtimeNanos(). While healthy, the watchdog must park without periodic polling or recurring wakeups; retirement signals it and starts a bounded elapsed-realtime deadline.
 
 Normal retirement:
 1. Parent sends STOP asynchronously.
