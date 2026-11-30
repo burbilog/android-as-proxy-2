@@ -175,7 +175,7 @@ internal class KeystoreSshTunnelManager(
                     if (!publishWhileRunning {
                             networkAvailable.tryReceive()
                             generation = gen
-                            ConnectionStateHolder.setState(ConnectionState.CONNECTING)
+                            if (!singleAttempt) ConnectionStateHolder.setState(ConnectionState.CONNECTING)
                         }) break
                     checkLive(gen, TransportGeneration.Phase.STARTING, 75_000L)
                     val sshIdentity = identity ?: AndroidKeystoreIdentity.getExisting(context)
@@ -215,7 +215,7 @@ internal class KeystoreSshTunnelManager(
                     ensureLive(gen)
                     val ready = synchronized(lifecycleLock) {
                         !destroyed && generation === gen && shouldRun() && gen.publishReady {
-                            ConnectionStateHolder.setState(ConnectionState.CONNECTED)
+                            if (!singleAttempt) ConnectionStateHolder.setState(ConnectionState.CONNECTED)
                             onHealthy?.invoke()
                         }
                     }
@@ -232,7 +232,7 @@ internal class KeystoreSshTunnelManager(
                             gen.requestStop(TransportGeneration.StopReason.SSH_LOST)
                             throw JSchException("SSH connection lost")
                         }
-                        publishWhileRunning {
+                        if (!singleAttempt) publishWhileRunning {
                             ConnectionStateHolder.setTrafficBytes(totalRx + gen.proxy.bytesFromInternet,
                                 totalTx + gen.proxy.bytesToInternet)
                         }
@@ -292,7 +292,9 @@ internal class KeystoreSshTunnelManager(
                     // No suspend/cancellable join here: cancellation cannot
                     // bypass ownership retirement or release the process gate.
                     gen.requestStop(TransportGeneration.StopReason.ATTEMPT_ENDED)
-                    publishWhileRunning { ConnectionStateHolder.setState(ConnectionState.RETRYING) }
+                    if (!singleAttempt) publishWhileRunning {
+                        ConnectionStateHolder.setState(ConnectionState.RETRYING)
+                    }
                     gen.retire(next, profile.remotePort)
                     lastSnapshot = gen.snapshot()
                     currentSession = null
@@ -301,7 +303,8 @@ internal class KeystoreSshTunnelManager(
                     totalTx += gen.proxy.bytesToInternet
                     synchronized(lifecycleLock) {
                         if (generation === gen) generation = null
-                        if (!destroyed) ConnectionStateHolder.setTrafficBytes(totalRx, totalTx)
+                        if (!singleAttempt && !destroyed)
+                            ConnectionStateHolder.setTrafficBytes(totalRx, totalTx)
                     }
                 }
                 if (singleAttempt || destroyed || !shouldRun()) break
