@@ -13,6 +13,7 @@ FIXTURE="$ROOT/scripts/ci-a1-server.sh"
 PKG=net.isaeff.android.asproxy2
 RUNNER="${PKG}.test/androidx.test.runner.AndroidJUnitRunner"
 TEST=net.isaeff.android.asproxy.A1EnrollmentIntegrationTest
+TRANSPORT_TEST=net.isaeff.android.asproxy.TransportProcessBoundaryTest
 STATE=/tmp/aap2-a1-ci
 
 sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" init
@@ -26,9 +27,10 @@ adb install -r app/build/outputs/apk/androidTest/github/debug/app-github-debug-a
 # must not create pending enrollment or alter the Direct Boot profile.
 run_test() {
   local method="$1"
+  local test_class="${2:-$TEST}"
   local output
   output=$(timeout 180 adb shell am instrument -w \
-    -e class "${TEST}#${method}" "$RUNNER")
+    -e class "${test_class}#${method}" "$RUNNER")
   printf '%s\n' "$output"
   grep -q 'OK (1 test)' <<<"$output" || {
     echo "A1 instrumentation FAILED: $method" >&2
@@ -290,6 +292,26 @@ assert data["id"] == sys.argv[1] and data["remote_port"] == int(sys.argv[2]), da
 assert data["listener_up"] is True and data["end_to_end_verified"] is False, data
 ' "$ID" "$PORT"
 echo 'A1 PASS: administrator probe through real Android reverse SOCKS'
+
+# Verify a real SOCKS CONNECT and response through the reverse forward.
+# The emulator connects back to the same disposable CI OpenSSH endpoint and
+# must receive its SSH-2.0 banner; this is not an authentication check.
+sudo aap2ctl probe "$ID" --target-host 10.0.2.2 --target-port 22224 \
+  --mode ssh-banner --timeout 5 --json | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+assert data["ok"] and data["status"] == "banner_ok", data
+assert data["stage"] == "banner" and data["end_to_end_verified"] is True, data
+assert data["target_mode"] == "ssh-banner" and data["target_port"] == 22224, data
+' 
+echo 'A1 PASS: reverse SOCKS CONNECT and SSH banner data-plane probe'
+
+# Exercise the disposable :transport process while the real production tunnel
+# remains owned by the main process. The child must die on STOP and on parent
+# Binder death, and it must read the already-enrolled Keystore key without
+# exporting private material.
+run_test childIsSeparateSameUidProcessAndCanReadExistingKeystoreIdentity "$TRANSPORT_TEST"
+run_test childSelfTerminatesWhenItsParentBinderDies "$TRANSPORT_TEST"
 
 
 # Test signed APK update WITHOUT ever uninstalling AAP2.
