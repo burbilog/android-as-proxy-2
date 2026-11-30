@@ -220,6 +220,8 @@ public final class BlackholeRekeyComparison {
         SSHClient ssh = new SSHClient(config);
         ssh.setSocketFactory(new TransportAbortComparison.OwnedFactory(physical));
         ssh.setConnectTimeout(TIMEOUT);
+        ssh.getTransport().setDisconnectListener((reason, message) ->
+                System.out.println("BLACKHOLE_DISCONNECT reason=" + reason + " message=" + message));
         // No socket read timeout: the independent progress observation
         // must trigger before ordinary library timeout. Explicit rekey
         // supplies an outstanding request during the network fault.
@@ -244,7 +246,14 @@ public final class BlackholeRekeyComparison {
                 });
                 Thread healthyThread = start(healthy, "blackhole-healthy-rekey");
                 tasks.add(healthyThread);
-                for (int i = 1; i <= 64; i++) exchange(echo, i);
+                try {
+                    for (int i = 1; i <= 64; i++) exchange(echo, i);
+                } catch (IOException | AssertionError e) {
+                    System.out.println("REKEY_HEALTHY_FAILURE echo=" + e + " rekey_done=" + healthy.isDone());
+                    try { healthy.get(1, TimeUnit.SECONDS); }
+                    catch (Exception rekeyError) { rekeyError.printStackTrace(System.out); }
+                    throw e;
+                }
                 healthy.get(15, TimeUnit.SECONDS);
                 healthyThread.join(1000);
                 check(!healthyThread.isAlive(), "healthy rekey task survived");
