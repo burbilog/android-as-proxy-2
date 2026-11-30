@@ -4,6 +4,7 @@ import net.schmizz.sshj.SSHClient;
 import net.schmizz.sshj.common.Message;
 import net.schmizz.sshj.common.SSHPacket;
 import net.schmizz.sshj.transport.Transport;
+import net.schmizz.sshj.connection.Connection;
 import net.schmizz.sshj.connection.channel.Channel;
 import net.schmizz.sshj.connection.channel.OpenFailException;
 import net.schmizz.sshj.connection.channel.forwarded.ConnectListener;
@@ -12,6 +13,7 @@ import net.schmizz.sshj.connection.channel.forwarded.RemotePortForwarder;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -73,6 +75,40 @@ public final class DirectChannelComparison {
         } catch (IOException e) {
             socket.close();
             throw e;
+        }
+    }
+
+    /**
+     * Experimental use of a protected extension hook, no reflection or
+     * patched dependency. This callback executes in the SSH reader.
+     * The admitted path ONLY queues an owned worker; rejection writes a
+     * packet and may block the reader under transport backpressure.
+     * That limitation must be tested separately before production use.
+     */
+    private static final class InlineOpener extends RemotePortForwarder {
+        final AtomicInteger callbacks = new AtomicInteger();
+        volatile Thread reader;
+
+        InlineOpener(Connection connection) { super(connection); }
+
+        @Override
+        protected void callListener(ConnectListener listener, Channel.Forwarded channel) {
+            Thread caller = Thread.currentThread();
+            if (reader == null) reader = caller;
+            check(reader == caller, "multiple dispatch threads");
+            boolean readerStack = false;
+            for (StackTraceElement frame : caller.getStackTrace()) {
+                if (frame.getClassName().equals("net.schmizz.sshj.transport.Reader")) readerStack = true;
+            }
+            check(readerStack, "callback not on SSH reader");
+            callbacks.incrementAndGet();
+            try {
+                listener.gotConnect(channel);
+            } catch (IOException failure) {
+                // Fail the fixture/transport rather than fall back to
+                // malformed stock reject or silently drop an open request.
+                throw new UncheckedIOException(failure);
+            }
         }
     }
 
@@ -319,13 +355,15 @@ public final class DirectChannelComparison {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 5 || !("stock".equals(args[4]) || "explicit".equals(args[4])))
-            throw new IllegalArgumentException("user ssh-port remote-port fixture stock|explicit");
+        if (args.length != 5 || !("stock".equals(args[4]) || "explicit".equals(args[4]) || "inline".equals(args[4])))
+            throw new IllegalArgumentException("user ssh-port remote-port fixture stock|explicit|inline");
         int sshPort = Integer.parseInt(args[1]);
         int remotePort = Integer.parseInt(args[2]);
         File fixture = new File(args[3]);
         SSHClient ssh = new SSHClient();
-        Handler handler = new Handler(ssh.getTransport(), "explicit".equals(args[4]));
+        boolean inline = "inline".equals(args[4]);
+        Handler handler = new Handler(ssh.getTransport(), !"stock".equals(args[4]));
+        InlineOpener opener = inline ? new InlineOpener(ssh.getConnection()) : null;
         Thread sampler = new Thread(handler::sample, "fixture-thread-sampler");
         sampler.setDaemon(true);
         sampler.start();
@@ -335,12 +373,25 @@ public final class DirectChannelComparison {
             owned.setTimeout(TIMEOUT);
             owned.connect(HOST, sshPort);
             owned.authPublickey(args[0], owned.loadKeys(new File(fixture, "client").getPath()));
-            owned.getRemotePortForwarder().bind(new RemotePortForwarder.Forward(HOST, remotePort), handler);
+            RemotePortForwarder forwarder;
+            if (inline) {
+                owned.getConnection().attach(opener);
+                forwarder = opener;
+            } else {
+                forwarder = owned.getRemotePortForwarder();
+            }
+            forwarder.bind(new RemotePortForwarder.Forward(HOST, remotePort), handler);
             halfClose(handler, remotePort, 'E');
             halfClose(handler, remotePort, 'C');
             halfClose(handler, remotePort, 'T');
             saturation(handler, remotePort);
             handler.sealed.set(true);
+            if (inline) {
+                check(opener.callbacks.get() == handler.accepted.get() + handler.rejected.get(), "dispatch count mismatch");
+                check(handler.peakCallbacks.get() == 1, "callbacks overlap");
+                check(handler.peakOpeners.get() == 0, "unexpected chanopener thread");
+                System.out.printf("INLINE_OPENER callbacks=%d dispatch_threads=1 chanopener=0%n", opener.callbacks.get());
+            }
         } finally {
             handler.sealed.set(true);
             handler.sampling.set(false);
