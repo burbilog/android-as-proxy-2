@@ -1,0 +1,259 @@
+package net.isaeff.android.asproxy
+
+import android.app.Service
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Message
+import android.os.Messenger
+import android.os.Process
+import android.os.RemoteException
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Versioned, bounded Messenger protocol shared by the parent and :transport process. */
+internal object TransportIpc {
+    const val VERSION = 1
+
+    const val IDENTIFY = 1
+    const val ATTACH_PARENT = 2
+    const val CHECK_EXISTING_IDENTITY = 3
+    const val STOP = 4
+
+    const val INFO = 101
+    const val PARENT_ATTACHED = 102
+    const val IDENTITY_RESULT = 103
+    const val STOP_ACK = 104
+    const val PARENT_DIED = 105
+    const val ERROR = 199
+
+    const val KEY_VERSION = "version"
+    const val KEY_GENERATION_ID = "generation_id"
+    const val KEY_PARENT_TOKEN = "parent_token"
+    const val KEY_PROCESS_NAME = "process_name"
+    const val KEY_PID = "pid"
+    const val KEY_UID = "uid"
+    const val KEY_REASON = "reason"
+    const val KEY_RESULT = "result"
+    const val KEY_PUBLIC_KEY_SHA256 = "public_key_sha256"
+    const val KEY_ERROR_CODE = "error_code"
+
+    const val RESULT_OK = "OK"
+    const val RESULT_KEYSTORE_UNAVAILABLE = "KEYSTORE_UNAVAILABLE"
+    const val ERROR_BAD_VERSION = "BAD_VERSION"
+    const val ERROR_BAD_GENERATION = "BAD_GENERATION"
+    const val ERROR_BUSY = "BUSY"
+    const val ERROR_PARENT_TOKEN_MISSING = "PARENT_TOKEN_MISSING"
+}
+
+/**
+ * Disposable, bound-only transport process.
+ *
+ * This first feasibility implementation deliberately has no SSH/SOCKS work.
+ * It proves process identity, asynchronous IPC, parent Binder death and
+ * child-only process termination before transport ownership is moved here.
+ */
+class TransportExecutorService : Service() {
+    private val retirementRequested = AtomicBoolean(false)
+    private val lifecycleLock = Any()
+
+    private lateinit var ipcThread: HandlerThread
+    private lateinit var messenger: Messenger
+
+    private var generationId: String? = null
+    private var parentToken: IBinder? = null
+    private var parentCallback: Messenger? = null
+
+    private val parentDeathRecipient = IBinder.DeathRecipient {
+        requestSelfTermination("PARENT_DIED", parentCallback, TransportIpc.PARENT_DIED)
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        ipcThread = HandlerThread("AAP2-transport-ipc").apply { start() }
+        messenger = Messenger(Handler(ipcThread.looper) { message ->
+            handleMessage(message)
+            true
+        })
+    }
+
+    override fun onBind(intent: Intent?): IBinder = messenger.binder
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // The executor is bound-only. An accidental start must not turn it
+        // into an independently sticky service or a second foreground service.
+        requestSelfTermination("UNEXPECTED_START", null, TransportIpc.STOP_ACK)
+        return START_NOT_STICKY
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        requestSelfTermination("UNBOUND", parentCallback, TransportIpc.STOP_ACK)
+        return false
+    }
+
+    private fun handleMessage(message: Message) {
+        val data = message.data ?: Bundle()
+        if (data.getInt(TransportIpc.KEY_VERSION, -1) != TransportIpc.VERSION) {
+            send(message.replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_VERSION)
+            }
+            return
+        }
+
+        when (message.what) {
+            TransportIpc.IDENTIFY -> identify(message.replyTo)
+            TransportIpc.ATTACH_PARENT -> attachParent(message)
+            TransportIpc.CHECK_EXISTING_IDENTITY -> checkExistingIdentity(message)
+            TransportIpc.STOP -> {
+                if (!matchesGeneration(data)) {
+                    send(message.replyTo, TransportIpc.ERROR) {
+                        putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
+                    }
+                } else {
+                    requestSelfTermination("STOP_REQUESTED", message.replyTo, TransportIpc.STOP_ACK)
+                }
+            }
+            else -> send(message.replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, "UNKNOWN_MESSAGE")
+            }
+        }
+    }
+
+    private fun identify(replyTo: Messenger?) {
+        send(replyTo, TransportIpc.INFO) {
+            putString(TransportIpc.KEY_PROCESS_NAME,
+                AndroidProcessIdentity.currentProcessName(this@TransportExecutorService).orEmpty())
+            putInt(TransportIpc.KEY_PID, Process.myPid())
+            putInt(TransportIpc.KEY_UID, Process.myUid())
+        }
+    }
+
+    private fun attachParent(message: Message) {
+        val data = message.data ?: Bundle()
+        val nextGeneration = data.getString(TransportIpc.KEY_GENERATION_ID)
+        val token = data.getBinder(TransportIpc.KEY_PARENT_TOKEN)
+        if (nextGeneration.isNullOrBlank() ||
+            nextGeneration.length > 64 ||
+            !nextGeneration.matches(Regex("[A-Za-z0-9_-]+"))) {
+            send(message.replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
+            }
+            return
+        }
+        if (token == null) {
+            send(message.replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_PARENT_TOKEN_MISSING)
+            }
+            return
+        }
+
+        val accepted = synchronized(lifecycleLock) {
+            if (retirementRequested.get() || generationId != null || parentToken != null) {
+                false
+            } else {
+                generationId = nextGeneration
+                parentToken = token
+                parentCallback = message.replyTo
+                true
+            }
+        }
+        if (!accepted) {
+            send(message.replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BUSY)
+            }
+            return
+        }
+
+        try {
+            token.linkToDeath(parentDeathRecipient, 0)
+        } catch (_: RemoteException) {
+            requestSelfTermination("PARENT_ALREADY_DEAD", message.replyTo, TransportIpc.PARENT_DIED)
+            return
+        }
+
+        if (!retirementRequested.get()) {
+            send(message.replyTo, TransportIpc.PARENT_ATTACHED) {
+                putString(TransportIpc.KEY_GENERATION_ID, nextGeneration)
+            }
+        }
+    }
+
+    private fun checkExistingIdentity(message: Message) {
+        if (!matchesGeneration(message.data ?: Bundle())) {
+            send(message.replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_GENERATION)
+            }
+            return
+        }
+
+        // Read-only: never create or replace an Android Keystore identity here.
+        val digest = runCatching {
+            val publicBlob = AndroidKeystoreIdentity.getExisting(this).getPublicKeyBlob()
+            MessageDigest.getInstance("SHA-256").digest(publicBlob)
+                .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        }.getOrNull()
+
+        send(message.replyTo, TransportIpc.IDENTITY_RESULT) {
+            putString(TransportIpc.KEY_RESULT,
+                if (digest == null) TransportIpc.RESULT_KEYSTORE_UNAVAILABLE
+                else TransportIpc.RESULT_OK)
+            if (digest != null) putString(TransportIpc.KEY_PUBLIC_KEY_SHA256, digest)
+        }
+    }
+
+    private fun matchesGeneration(data: Bundle): Boolean {
+        val supplied = data.getString(TransportIpc.KEY_GENERATION_ID)
+        return synchronized(lifecycleLock) {
+            generationId != null && supplied == generationId && !retirementRequested.get()
+        }
+    }
+
+    private fun send(target: Messenger?, what: Int, fill: Bundle.() -> Unit = {}) {
+        if (target == null) return
+        val reply = Message.obtain(null, what).apply {
+            data = Bundle().apply {
+                putInt(TransportIpc.KEY_VERSION, TransportIpc.VERSION)
+                fill()
+            }
+        }
+        try {
+            target.send(reply)
+        } catch (_: RemoteException) {
+            // Parent death is handled independently through the death token.
+        }
+    }
+
+    private fun requestSelfTermination(
+        reason: String,
+        replyTo: Messenger?,
+        replyWhat: Int
+    ) {
+        if (!retirementRequested.compareAndSet(false, true)) return
+        send(replyTo ?: parentCallback, replyWhat) {
+            putString(TransportIpc.KEY_REASON, reason)
+            generationId?.let { putString(TransportIpc.KEY_GENERATION_ID, it) }
+        }
+        Thread({
+            try {
+                // Give the one-way acknowledgement time to enter Binder's queue.
+                Thread.sleep(250)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            Process.killProcess(Process.myPid())
+        }, "AAP2-transport-self-terminate").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    override fun onDestroy() {
+        parentToken?.let { token ->
+            runCatching { token.unlinkToDeath(parentDeathRecipient, 0) }
+        }
+        if (::ipcThread.isInitialized) ipcThread.quitSafely()
+        super.onDestroy()
+    }
+}
