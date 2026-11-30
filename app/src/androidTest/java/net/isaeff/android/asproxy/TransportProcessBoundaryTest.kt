@@ -42,8 +42,7 @@ class TransportProcessBoundaryTest {
         val connection: ServiceConnection,
         val death: CountDownLatch,
         val reconnected: CountDownLatch,
-        val reconnectedDeath: CountDownLatch,
-        val connectionCount: AtomicInteger
+        val reconnectedDeath: CountDownLatch
     ) {
         val messenger: Messenger get() = requireNotNull(messengerRef.get())
         val binder: IBinder get() = requireNotNull(binderRef.get())
@@ -106,8 +105,7 @@ class TransportProcessBoundaryTest {
             connection,
             death,
             reconnected,
-            reconnectedDeath,
-            connectionCount
+            reconnectedDeath
         )
     }
 
