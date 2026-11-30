@@ -2,7 +2,9 @@
 # Fault injection ONLY on a single disposable loopback SSH TCP connection.
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "${AAP2_DISPOSABLE_SSHJ_TEST:-}" == YES ]]
-[[ $# == 3 ]]
+[[ $# == 4 ]]
+remote_port=$4
+[[ "$remote_port" =~ ^2112[0-8]$ ]]
 cp=$1
 user=$2
 tmp=$3
@@ -34,7 +36,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 timeout 120s java -cp "$cp" net.isaeff.aap2.experiment.BlackholeRekeyComparison \
-    "$user" 21122 21124 "$tmp" &
+    "$user" 21122 "$remote_port" "$tmp" &
 pid=$!
 for ((i=0; i<600; i++)); do
   [[ -s "$tmp/blackhole-ready" ]] && break
