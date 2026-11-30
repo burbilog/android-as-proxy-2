@@ -81,6 +81,10 @@ internal object TransportIpc {
     const val KEY_EVENT_KEYS = "event_keys"
     const val KEY_EVENT_VALUES = "event_values"
     const val KEY_EVENT_GENERATION = "event_generation"
+    const val KEY_TRANSPORT_GENERATION = "transport_generation"
+    const val KEY_TERMINATIONS = "terminations"
+    const val DNS_USER = "user"
+    const val DNS_SSH = "ssh"
     const val KEY_CONNECTED = "connected"
     const val KEY_AGE_MS = "age_ms"
     const val KEY_SSH_UPTIME_MS = "ssh_uptime_ms"
@@ -128,6 +132,86 @@ internal object TransportIpc {
     const val ERROR_BUSY = "BUSY"
     const val ERROR_BAD_PARENT_TOKEN = "BAD_PARENT_TOKEN"
     const val ERROR_BAD_PROFILE = "BAD_PROFILE"
+
+    /** Decode only the fixed, numeric snapshot schema emitted by this package. */
+    fun readSnapshot(data: Bundle): TransportGeneration.Snapshot? {
+        val generation = data.getLong(KEY_TRANSPORT_GENERATION, -1L)
+        val phase = runCatching {
+            TransportGeneration.Phase.valueOf(data.getString(KEY_PHASE) ?: "")
+        }.getOrNull() ?: return null
+        if (generation < 0L) return null
+        val reason = data.getString(KEY_REASON)?.let {
+            runCatching { TransportGeneration.StopReason.valueOf(it) }.getOrNull()
+        }
+        val stoppedFrom = data.getString("stopped_from")?.let {
+            runCatching { TransportGeneration.Phase.valueOf(it) }.getOrNull()
+        }
+        val closeCounts = data.getLongArray(KEY_TERMINATIONS)
+        val reasons = Socks5ProxyServer.CloseReason.values()
+        val terminations = reasons.mapIndexed { index, value ->
+            value to (closeCounts?.getOrNull(index) ?: 0L)
+        }.toMap()
+        val socks = Socks5ProxyServer.Snapshot(
+            limit = data.getInt(KEY_SOCKS_LIMIT, 0),
+            occupied = data.getInt(KEY_OCCUPIED, 0),
+            free = data.getInt(KEY_FREE, 0),
+            handshake = data.getInt(KEY_HANDSHAKE, 0),
+            dns = data.getInt(KEY_DNS, 0),
+            connect = data.getInt(KEY_CONNECT, 0),
+            reply = data.getInt(KEY_REPLY, 0),
+            relay = data.getInt(KEY_RELAY, 0),
+            halfClosed = data.getInt(KEY_HALF_CLOSED, 0),
+            closing = data.getInt(KEY_CLOSING, 0),
+            clients = data.getInt(KEY_CLIENTS, 0),
+            peers = data.getInt(KEY_PEERS, 0),
+            tasks = data.getInt(KEY_TASKS, 0),
+            accepted = data.getLong(KEY_ACCEPTED, 0L),
+            completed = data.getLong(KEY_COMPLETED, 0L),
+            rejected = data.getLong(KEY_REJECTED, 0L),
+            oldestMs = data.getLong(KEY_OLDEST_MS, 0L),
+            writeAgeMs = data.getLong(KEY_WRITE_AGE_MS, 0L),
+            listenerRunning = data.getBoolean(KEY_LISTENER, false),
+            rx = data.getLong(KEY_RX, 0L),
+            tx = data.getLong(KEY_TX, 0L),
+            terminations = terminations
+        )
+        return TransportGeneration.Snapshot(
+            id = generation,
+            phase = phase,
+            reason = reason,
+            stoppedFrom = stoppedFrom,
+            ageMs = data.getLong(KEY_AGE_MS, 0L),
+            sshUptimeMs = if (data.containsKey(KEY_SSH_UPTIME_MS))
+                data.getLong(KEY_SSH_UPTIME_MS) else null,
+            socks = socks,
+            sshThreads = data.getInt(KEY_SSH_THREADS, 0),
+            forwarded = data.getInt(KEY_FORWARDED, 0),
+            creating = data.getInt(KEY_FORWARD_CREATING, 0)
+        )
+    }
+
+    fun readDns(data: Bundle, lane: String): BoundedDnsResolver.Snapshot? {
+        val keys = when (lane) {
+            DNS_USER -> arrayOf(
+                KEY_USER_DNS_OUTSTANDING, KEY_USER_DNS_DETACHED, KEY_USER_DNS_AGE_MS,
+                KEY_USER_DNS_FAILURES, KEY_USER_DNS_TIMEOUTS, KEY_USER_DNS_REJECTED
+            )
+            DNS_SSH -> arrayOf(
+                KEY_SSH_DNS_OUTSTANDING, KEY_SSH_DNS_DETACHED, KEY_SSH_DNS_AGE_MS,
+                KEY_SSH_DNS_FAILURES, KEY_SSH_DNS_TIMEOUTS, KEY_SSH_DNS_REJECTED
+            )
+            else -> return null
+        }
+        if (!data.containsKey(keys[0])) return null
+        return BoundedDnsResolver.Snapshot(
+            outstanding = data.getInt(keys[0], 0),
+            detached = data.getInt(keys[1], 0),
+            oldestAgeMs = data.getLong(keys[2], 0L),
+            failures = data.getLong(keys[3], 0L),
+            timeouts = data.getLong(keys[4], 0L),
+            rejected = data.getLong(keys[5], 0L)
+        )
+    }
 }
 
 /**
@@ -401,6 +485,7 @@ class TransportExecutorService : Service() {
             }
             val socks = snapshot.socks
             putString(TransportIpc.KEY_PHASE, snapshot.phase.name)
+            putLong(TransportIpc.KEY_TRANSPORT_GENERATION, snapshot.id)
             putLong(TransportIpc.KEY_AGE_MS, snapshot.ageMs)
             snapshot.sshUptimeMs?.let { putLong(TransportIpc.KEY_SSH_UPTIME_MS, it) }
             putInt(TransportIpc.KEY_SOCKS_LIMIT, socks.limit)
@@ -424,6 +509,8 @@ class TransportExecutorService : Service() {
             putLong(TransportIpc.KEY_OLDEST_MS, socks.oldestMs)
             putLong(TransportIpc.KEY_WRITE_AGE_MS, socks.writeAgeMs)
             putBoolean(TransportIpc.KEY_LISTENER, socks.listenerRunning)
+            putLongArray(TransportIpc.KEY_TERMINATIONS,
+                Socks5ProxyServer.CloseReason.values().map { socks.terminations[it] ?: 0L }.toLongArray())
             putInt(TransportIpc.KEY_SSH_THREADS, snapshot.sshThreads)
             putInt(TransportIpc.KEY_FORWARDED, snapshot.forwarded)
             putInt(TransportIpc.KEY_FORWARD_CREATING, snapshot.creating)
