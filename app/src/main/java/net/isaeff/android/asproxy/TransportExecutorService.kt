@@ -445,14 +445,9 @@ class TransportExecutorService : Service() {
             }
         }
         manager.onCleanupStuck = {
-            // The structured GENERATION_SHUTDOWN_TIMEOUT event is also forwarded.
-            send(parentCallback, TransportIpc.EVENT) {
-                putString(TransportIpc.KEY_EVENT_CODE,
-                    DiagnosticEvents.Code.GENERATION_SHUTDOWN_TIMEOUT.name)
-                putString(TransportIpc.KEY_EVENT_SEVERITY, DiagnosticEvents.Severity.ERROR.name)
-                putStringArrayList(TransportIpc.KEY_EVENT_KEYS, arrayListOf())
-                putStringArrayList(TransportIpc.KEY_EVENT_VALUES, arrayListOf())
-            }
+            // Cleanup has exceeded its bounded deadline. Do not leave a live
+            // process behind merely because the JSch worker cannot finish.
+            finishRetirement("CLEANUP_STUCK")
         }
 
         val job = manager.start()
@@ -484,6 +479,7 @@ class TransportExecutorService : Service() {
                 return@send
             }
             val socks = snapshot.socks
+            putLong(TransportIpc.KEY_TRANSPORT_GENERATION, snapshot.id)
             putString(TransportIpc.KEY_PHASE, snapshot.phase.name)
             putLong(TransportIpc.KEY_TRANSPORT_GENERATION, snapshot.id)
             putLong(TransportIpc.KEY_AGE_MS, snapshot.ageMs)
@@ -506,6 +502,8 @@ class TransportExecutorService : Service() {
             putLong(TransportIpc.KEY_REJECTED, socks.rejected)
             putLong(TransportIpc.KEY_RX, socks.rx)
             putLong(TransportIpc.KEY_TX, socks.tx)
+            putLongArray(TransportIpc.KEY_TERMINATIONS,
+                Socks5ProxyServer.CloseReason.values().map { socks.terminations[it] ?: 0L }.toLongArray())
             putLong(TransportIpc.KEY_OLDEST_MS, socks.oldestMs)
             putLong(TransportIpc.KEY_WRITE_AGE_MS, socks.writeAgeMs)
             putBoolean(TransportIpc.KEY_LISTENER, socks.listenerRunning)
