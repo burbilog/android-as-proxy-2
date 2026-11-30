@@ -62,9 +62,9 @@ class TransportExecutorService : Service() {
     private lateinit var ipcThread: HandlerThread
     private lateinit var messenger: Messenger
 
-    private var generationId: String? = null
-    private var parentToken: IBinder? = null
-    private var parentCallback: Messenger? = null
+    @Volatile private var generationId: String? = null
+    @Volatile private var parentToken: IBinder? = null
+    @Volatile private var parentCallback: Messenger? = null
 
     private val parentDeathRecipient = IBinder.DeathRecipient {
         requestSelfTermination("PARENT_DIED", parentCallback, TransportIpc.PARENT_DIED)
