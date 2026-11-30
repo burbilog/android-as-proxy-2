@@ -57,6 +57,7 @@ internal object TransportIpc {
  */
 class TransportExecutorService : Service() {
     private val retirementRequested = AtomicBoolean(false)
+    private val identityCheckStarted = AtomicBoolean(false)
     private val lifecycleLock = Any()
 
     private lateinit var ipcThread: HandlerThread
@@ -187,19 +188,35 @@ class TransportExecutorService : Service() {
             }
             return
         }
+        if (!identityCheckStarted.compareAndSet(false, true)) {
+            send(message.replyTo, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BUSY)
+            }
+            return
+        }
 
-        // Read-only: never create or replace an Android Keystore identity here.
-        val digest = runCatching {
-            val publicBlob = AndroidKeystoreIdentity.getExisting(this).getPublicKeyBlob()
-            MessageDigest.getInstance("SHA-256").digest(publicBlob)
-                .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
-        }.getOrNull()
+        // Keystore provider calls can block. Never run them on the IPC
+        // HandlerThread: STOP and parent-death handling must stay responsive.
+        val requestedGeneration = generationId
+        Thread({
+            // Read-only: never create or replace an Android Keystore identity here.
+            val digest = runCatching {
+                val publicBlob = AndroidKeystoreIdentity.getExisting(this).getPublicKeyBlob()
+                MessageDigest.getInstance("SHA-256").digest(publicBlob)
+                    .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+            }.getOrNull()
 
-        send(message.replyTo, TransportIpc.IDENTITY_RESULT) {
-            putString(TransportIpc.KEY_RESULT,
-                if (digest == null) TransportIpc.RESULT_KEYSTORE_UNAVAILABLE
-                else TransportIpc.RESULT_OK)
-            if (digest != null) putString(TransportIpc.KEY_PUBLIC_KEY_SHA256, digest)
+            if (requestedGeneration == generationId && !retirementRequested.get()) {
+                send(message.replyTo, TransportIpc.IDENTITY_RESULT) {
+                    putString(TransportIpc.KEY_RESULT,
+                        if (digest == null) TransportIpc.RESULT_KEYSTORE_UNAVAILABLE
+                        else TransportIpc.RESULT_OK)
+                    if (digest != null) putString(TransportIpc.KEY_PUBLIC_KEY_SHA256, digest)
+                }
+            }
+        }, "AAP2-transport-keystore-check").apply {
+            isDaemon = true
+            start()
         }
     }
 
