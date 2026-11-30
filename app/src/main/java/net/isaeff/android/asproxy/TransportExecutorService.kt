@@ -30,6 +30,7 @@ internal object TransportIpc {
     const val IDENTITY_RESULT = 103
     const val STOP_ACCEPTED = 104 // Request accepted; Binder death, not this message, confirms exit.
     const val PARENT_DIED = 105
+    const val IDENTITY_CHECK_STARTED = 106
     const val ERROR = 199
 
     const val KEY_VERSION = "version"
@@ -41,6 +42,7 @@ internal object TransportIpc {
     const val KEY_RESULT = "result"
     const val KEY_PUBLIC_KEY_SHA256 = "public_key_sha256"
     const val KEY_ERROR_CODE = "error_code"
+    const val KEY_DURATION_MS = "duration_ms"
 
     const val RESULT_OK = "OK"
     const val RESULT_KEYSTORE_UNAVAILABLE = "KEYSTORE_UNAVAILABLE"
@@ -234,8 +236,12 @@ class TransportExecutorService : Service() {
         // Keystore provider calls can block. Never run them on the IPC
         // HandlerThread: STOP and parent-death handling must stay responsive.
         val requestedGeneration = generationId
+        send(message.replyTo, TransportIpc.IDENTITY_CHECK_STARTED) {
+            putString(TransportIpc.KEY_GENERATION_ID, requestedGeneration)
+        }
         Thread({
             // Read-only: never create or replace an Android Keystore identity here.
+            val checkStartedMs = SystemClock.elapsedRealtime()
             val digest = try {
                 val publicBlob = AndroidKeystoreIdentity.getExisting(this).getPublicKeyBlob()
                 MessageDigest.getInstance("SHA-256").digest(publicBlob)
@@ -249,6 +255,8 @@ class TransportExecutorService : Service() {
                     putString(TransportIpc.KEY_RESULT,
                         if (digest == null) TransportIpc.RESULT_KEYSTORE_UNAVAILABLE
                         else TransportIpc.RESULT_OK)
+                    putLong(TransportIpc.KEY_DURATION_MS,
+                        SystemClock.elapsedRealtime() - checkStartedMs)
                     if (digest != null) putString(TransportIpc.KEY_PUBLIC_KEY_SHA256, digest)
                 }
             }
