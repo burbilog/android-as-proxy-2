@@ -113,7 +113,8 @@ class TransportProcessBoundaryTest {
 
     private fun unbindAndAwaitReboundDeath(bound: Bound) {
         runCatching { context.unbindService(bound.connection) }
-        if (bound.reconnected.count == 0L) {
+        // Allow a Binder callback already queued by ActivityManager to arrive.
+        if (bound.reconnected.await(1, TimeUnit.SECONDS)) {
             assertTrue(
                 "Android recreated child process did not die after unbind",
                 bound.reconnectedDeath.await(10, TimeUnit.SECONDS)
