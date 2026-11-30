@@ -110,7 +110,7 @@ fi
 # its peer or dropping an already established sibling.
 if timeout 60s java -cp "$cp" net.isaeff.aap2.experiment.ChannelCancelComparison \
     "$user" 21122 21124 "$tmp" observe; then
-  echo "QUALIFICATION_SINGLE_CANCEL status=passed"
+  echo "QUALIFICATION_SINGLE_CANCEL status=observed"
 else
   echo "QUALIFICATION_SINGLE_CANCEL status=failed"
   rc=1
