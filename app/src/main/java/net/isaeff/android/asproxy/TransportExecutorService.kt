@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Versioned, bounded Messenger protocol shared by the parent and :transport process. */
 internal object TransportIpc {
-    const val VERSION = 1
+    const val VERSION = 2
 
     const val IDENTIFY = 1
     const val ATTACH_PARENT = 2
@@ -56,6 +56,7 @@ internal object TransportIpc {
 
     const val KEY_VERSION = "version"
     const val KEY_GENERATION_ID = "generation_id"
+    const val KEY_PARENT_INSTANCE_ID = "parent_instance_id"
     const val KEY_PROCESS_NAME = "process_name"
     const val KEY_PID = "pid" // Diagnostics only; never a process-control handle.
     const val KEY_UID = "uid"
@@ -131,6 +132,7 @@ internal object TransportIpc {
     const val ERROR_BAD_GENERATION = "BAD_GENERATION"
     const val ERROR_BUSY = "BUSY"
     const val ERROR_BAD_PARENT_TOKEN = "BAD_PARENT_TOKEN"
+    const val ERROR_BAD_PARENT_INSTANCE = "BAD_PARENT_INSTANCE"
     const val ERROR_BAD_PROFILE = "BAD_PROFILE"
 
     /** Decode only the fixed, numeric snapshot schema emitted by this package. */
@@ -235,6 +237,7 @@ class TransportExecutorService : Service() {
     private lateinit var messenger: Messenger
 
     @Volatile private var generationId: String? = null
+    @Volatile private var parentInstanceId: String? = null
     @Volatile private var parentToken: IBinder? = null
     @Volatile private var parentCallback: Messenger? = null
     @Volatile private var tunnelManager: KeystoreSshTunnelManager? = null
@@ -345,10 +348,16 @@ class TransportExecutorService : Service() {
     private fun attachParent(message: Message) {
         val data = message.data ?: Bundle()
         val nextGeneration = data.getString(TransportIpc.KEY_GENERATION_ID)
+        val nextParentInstance = data.getString(TransportIpc.KEY_PARENT_INSTANCE_ID)
         val callback = message.replyTo
         if (nextGeneration.isNullOrBlank() || nextGeneration.length > 64 ||
             !nextGeneration.matches(Regex("[A-Za-z0-9_-]+"))) {
             sendError(callback, TransportIpc.ERROR_BAD_GENERATION)
+            return
+        }
+        if (nextParentInstance.isNullOrBlank() || nextParentInstance.length > 64 ||
+            !nextParentInstance.matches(Regex("[A-Za-z0-9_-]+"))) {
+            sendError(callback, TransportIpc.ERROR_BAD_PARENT_INSTANCE)
             return
         }
         if (callback == null) {
@@ -365,6 +374,7 @@ class TransportExecutorService : Service() {
             if (retirementRequested.get() || generationId != null || parentToken != null) false
             else {
                 generationId = nextGeneration
+                parentInstanceId = nextParentInstance
                 parentToken = token
                 parentCallback = callback
                 true
@@ -448,8 +458,9 @@ class TransportExecutorService : Service() {
             }
         }
         manager.onCleanupStuck = {
-            // Cleanup has exceeded its bounded deadline. Do not leave a live
-            // process behind merely because the JSch worker cannot finish.
+            // Preserve the last resource snapshot before the independent
+            // watchdog forces process death.
+            sendHealth(TransportIpc.FINAL_SNAPSHOT)
             finishRetirement("CLEANUP_STUCK")
         }
 
@@ -597,8 +608,11 @@ class TransportExecutorService : Service() {
 
     private fun matchesGeneration(data: Bundle): Boolean {
         val supplied = data.getString(TransportIpc.KEY_GENERATION_ID)
+        val suppliedParent = data.getString(TransportIpc.KEY_PARENT_INSTANCE_ID)
         return synchronized(lifecycleLock) {
-            generationId != null && supplied == generationId && !retirementRequested.get()
+            generationId != null && supplied == generationId &&
+                parentInstanceId != null && suppliedParent == parentInstanceId &&
+                !retirementRequested.get()
         }
     }
 
@@ -612,6 +626,7 @@ class TransportExecutorService : Service() {
             data = Bundle().apply {
                 putInt(TransportIpc.KEY_VERSION, TransportIpc.VERSION)
                 generationId?.let { putString(TransportIpc.KEY_GENERATION_ID, it) }
+                parentInstanceId?.let { putString(TransportIpc.KEY_PARENT_INSTANCE_ID, it) }
                 fill()
             }
         }

@@ -140,12 +140,15 @@ class TransportProcessBoundaryTest {
         what: Int,
         replyTo: Messenger,
         generation: String? = null,
-        parentToken: IBinder? = null
+        parentToken: IBinder? = null,
+        parentInstanceId: String? = generation
     ) = Message.obtain(null, what).apply {
         this.replyTo = replyTo
         data = Bundle().apply {
             putInt(TransportIpc.KEY_VERSION, TransportIpc.VERSION)
             if (generation != null) putString(TransportIpc.KEY_GENERATION_ID, generation)
+            if (parentInstanceId != null)
+                putString(TransportIpc.KEY_PARENT_INSTANCE_ID, parentInstanceId)
             if (parentToken != null) putBinder(TransportIpc.KEY_PARENT_TOKEN, parentToken)
         }
     }

@@ -10,7 +10,8 @@ import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
+import android.os.HandlerThread
+import android.os.Process
 import android.os.Message
 import android.os.Messenger
 import android.os.RemoteException
@@ -56,6 +57,7 @@ internal class TransportProcessSupervisor(
     var onHealthy: (() -> Unit)? = null
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val parentInstanceId = UUID.randomUUID().toString()
     private val lifecycleLock = Any()
     @Volatile private var destroyed = false
     private var job: Job? = null
@@ -311,7 +313,10 @@ internal class TransportProcessSupervisor(
             var recoveryStuckReported = false
             var bindRecoveryStuckReported = false
 
-            val callback = Messenger(Handler(Looper.getMainLooper()) { message ->
+            val callbackThread = HandlerThread(
+                "AAP2-transport-parent-ipc", Process.THREAD_PRIORITY_DEFAULT
+            ).apply { isDaemon = true; start() }
+            val callback = Messenger(Handler(callbackThread.looper) { message ->
                 events.trySend(ChildEvent.Message(message.what, Bundle(message.data ?: Bundle())))
                 true
             })
@@ -324,34 +329,21 @@ internal class TransportProcessSupervisor(
             }
 
             connection = object : ServiceConnection {
+                // Android invokes these callbacks on the main thread. Keep them
+                // to bounded event dispatch; Binder calls and unbind run on IO.
                 override fun onServiceConnected(name: ComponentName?, service: IBinder) {
-                    binders.add(service)
-                    val recipient = IBinder.DeathRecipient {
-                        binders.remove(service)
-                        events.trySend(ChildEvent.BinderDied(service))
-                    }
-                    try {
-                        service.linkToDeath(recipient, 0)
-                    } catch (_: RemoteException) {
-                        binders.remove(service)
-                        events.trySend(ChildEvent.BinderDied(service))
-                        return
-                    }
                     events.trySend(ChildEvent.Connected(Messenger(service), service))
                 }
 
                 override fun onServiceDisconnected(name: ComponentName?) {
-                    unbindOnce()
                     events.trySend(ChildEvent.Disconnected)
                 }
 
                 override fun onBindingDied(name: ComponentName?) {
-                    unbindOnce()
                     events.trySend(ChildEvent.BindingDied)
                 }
 
                 override fun onNullBinding(name: ComponentName?) {
-                    unbindOnce()
                     events.trySend(ChildEvent.NullBinding)
                 }
             }
@@ -365,6 +357,7 @@ internal class TransportProcessSupervisor(
             }
             if (!bindOk) {
                 bound.set(false)
+                callbackThread.quitSafely()
                 return AttemptOutcome.BIND_FAILED
             }
 
@@ -374,6 +367,7 @@ internal class TransportProcessSupervisor(
                     data = Bundle().apply {
                         putInt(TransportIpc.KEY_VERSION, TransportIpc.VERSION)
                         putString(TransportIpc.KEY_GENERATION_ID, generationId)
+                        putString(TransportIpc.KEY_PARENT_INSTANCE_ID, parentInstanceId)
                         fill()
                     }
                     replyTo = callback
@@ -395,7 +389,7 @@ internal class TransportProcessSupervisor(
             }
 
             fun onReadyOnce() {
-                if (!ready) {
+                if (!ready && !destroyed && shouldRun() && stopReason.get() == null) {
                     ready = true
                     onReady()
                 }
@@ -521,6 +515,17 @@ internal class TransportProcessSupervisor(
                         }
                         is AttemptInput.Event -> when (val event = input.event) {
                             is ChildEvent.Connected -> {
+                                binders.add(event.binder)
+                                val recipient = IBinder.DeathRecipient {
+                                    events.trySend(ChildEvent.BinderDied(event.binder))
+                                }
+                                try {
+                                    event.binder.linkToDeath(recipient, 0)
+                                } catch (_: RemoteException) {
+                                    binders.remove(event.binder)
+                                    events.trySend(ChildEvent.BinderDied(event.binder))
+                                    continue
+                                }
                                 if (waitingForDeath || unbound.get()) {
                                     unbindOnce()
                                     quietUntilMs = 0L
@@ -552,6 +557,14 @@ internal class TransportProcessSupervisor(
                             }
                             is ChildEvent.Message -> {
                                 val data = event.data
+                                val messageGeneration = data.getString(TransportIpc.KEY_GENERATION_ID)
+                                val messageParent = data.getString(TransportIpc.KEY_PARENT_INSTANCE_ID)
+                                if (data.getInt(TransportIpc.KEY_VERSION, -1) != TransportIpc.VERSION ||
+                                    (messageGeneration != null && messageGeneration != generationId) ||
+                                    (messageParent != null && messageParent != parentInstanceId)) {
+                                    requestStop(StopReason.IPC_ERROR)
+                                    continue
+                                }
                                 when (event.what) {
                                     TransportIpc.PARENT_ATTACHED -> {
                                         attached = true
@@ -584,7 +597,8 @@ internal class TransportProcessSupervisor(
                                         }.getOrDefault(SshFailurePolicy.Action.RETRY_NETWORK)
                                         failure = AttemptOutcome.Failed(
                                             action, data.getBoolean(TransportIpc.KEY_LOADING_IDENTITY, false))
-                                        ConnectionStateHolder.setState(ConnectionState.RETRYING)
+                                        if (!destroyed && stopReason.get() == null)
+                                            ConnectionStateHolder.setState(ConnectionState.RETRYING)
                                     }
                                     TransportIpc.FINAL_SNAPSHOT -> {
                                         recordSnapshot(data)
@@ -618,6 +632,7 @@ internal class TransportProcessSupervisor(
                 unbindOnce()
                 events.close()
                 stopSignal.close()
+                callbackThread.quitSafely()
             }
         }
     }
