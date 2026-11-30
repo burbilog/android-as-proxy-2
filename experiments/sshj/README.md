@@ -165,3 +165,12 @@ The passing JVM run established:
 The real-OpenSSH failures are consistent with the pinned JSch 2.28.8 source, not merely a SOCKS relay timeout. In `ChannelForwardedTCPIP.run()`, local socket EOF causes JSch to send SSH channel EOF, leave the read loop, and then unconditionally call `disconnect()`; that closes the forwarded channel before the peer's response can complete. In the opposite direction, `Channel.eof_remote()` calls `IO.out_close()`, which closes the forwarded socket's output stream; Java socket stream closure closes the associated socket, so the other TCP direction cannot continue independently. This is a source-level explanation for the observed client-first response loss and target-first request loss. A narrowly scoped JSch correction needs its own regression test and upstream discussion; no patch or fork is included here.
 
 No production SSH library, Android transport, server policy, enrollment state, signing material or release has changed. PR #58 remains a draft experiment; neither the diagnostic rejection packet nor the inline opener is approved for production.
+
+
+## Deterministic bind registration race
+
+SSHJ's `RemotePortForwarder.bind()` sends and waits for the `tcpip-forward` global request before inserting the fixed `Forward` into its `listeners` map. The transport reader can process a server `forwarded-tcpip` immediately after delivering `REQUEST_SUCCESS`, before the bind caller resumes and registers the listener. The missing-listener path calls `Channel.reject()`, which reaches the already reproduced malformed stock `CHANNEL_OPEN_FAILURE` encoder.
+
+`BindRaceComparison` pauses the bind caller after `REQUEST_SUCCESS` and before the listener insertion, then connects to the newly opened server-side port. It first verifies the stock path loses the SSH transport and closes the forwarded TCP peer. It repeats on a fresh session with a fixed-port subclass that inserts the listener before sending `tcpip-forward`, and requires a payload-verified forwarded channel while the bind caller is still paused.
+
+This is an isolated JVM/OpenSSH fixture. The pre-registration approach is only a candidate adapter technique; no Android production code or SSHJ dependency has changed. CI result pending.
