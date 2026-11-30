@@ -427,15 +427,28 @@ additional Binder client; they are not an uncontaminated background importance
 measurement, a hard memory budget, or physical-device acceptance. The isolated
 blocked-worker test is not equivalent to a blocked JSch teardown on a live tunnel.
 
-The next A1 extension injects three child SIGKILLs and a bidirectional SSH
-blackhole into the live enrolled emulator, outside the app and without
-instrumentation, requiring the same parent PID, a different child PID, and
-verified SOCKS HTTP after recovery. The blackhole must retire the original child
-before the fault is removed. This is a test-only numeric PID signal using
-`run-as` on the disposable debug APK, not a production recovery mechanism.
-The existing 64-slot capacity checks run afterwards. Results remain pending
-until that new CI run completes; real JSch half-close and physical acceptance
-remain independent gates.
+The [first live fault-injection run](https://github.com/burbilog/android-as-proxy-2/actions/runs/46526551592)
+at `c19d53a677cd3dd5599bd77c732b78c604f07d5c` produced these results:
+
+| Scenario | API 30 | API 34 |
+| --- | --- | --- |
+| Child SIGKILL, three consecutive recoveries | Injection denied (run-as) | 12, 15, 26 s |
+| Original child retired during SSH blackhole | Not reached | 43 s |
+| SOCKS payload after lifting blackhole | Not reached | 43 s |
+| Both 64-slot capacity checks after faults | Not reached | Passed |
+| Same parent PID throughout the fault tests | Not completed | Passed |
+
+The API 30 failure was `kill: Permission denied` in the test injector;
+no successful SIGKILL or subsequent blackhole was demonstrated there.
+The precise permission-denial mechanism was not established. The revised
+fixture uses root adb only on a verified disposable debuggable emulator,
+restores ordinary shell adb before the network test, and does not change
+SELinux or app privileges. It distinguishes failed adb process queries
+from a successfully observed empty process list. This is external test
+injection, not a production recovery API or numeric PID fallback.
+The revised run remains pending. Real JSch half-close, live stuck teardown,
+100+ replacements, and physical acceptance remain independent gates.
+
 
 ### Phase 5 — Regression, chaos and physical acceptance
 

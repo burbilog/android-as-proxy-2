@@ -141,6 +141,9 @@ clear_blackhole() {
 
 cleanup() {
   clear_blackhole || true
+  if [ "${FAULT_ADB_ROOT:-0}" = 1 ]; then
+    timeout 30 adb unroot >/dev/null 2>&1 || true
+  fi
   # Release either instrumentation process on earlier failure.
   adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-ui-verified-go; touch files/a1-ci-ui-release; touch files/a1-ci-release-test; touch files/a1-ci-release-upgrade-test; touch files/a1-ci-release-disconnect-test'" \
     >/dev/null 2>&1 || true
@@ -433,7 +436,10 @@ echo 'A1 PASS: targeted server SSH restart restored Android SOCKS5 greeting and 
 # or Activity. Fault injection belongs only to this disposable CI host.
 # PID observations are test evidence, NOT a production process-control API.
 process_pid() {
-  timeout 5 adb shell pidof "$1" | tr -d '\r'
+  # A successful empty process listing means absence. An adb failure must
+  # remain an error, never masquerade as a confirmed process exit.
+  timeout 5 adb shell ps -A -o PID,NAME | tr -d '\r' |
+    awk -v name="$1" '$2 == name {print $1}'
 }
 single_pid() {
   [[ "$1" =~ ^[1-9][0-9]*$ ]]
@@ -464,9 +470,9 @@ await_replacement_payload() {
   local old="$1" deadline=$((SECONDS + 120)) current
   while [ "$SECONDS" -lt "$deadline" ]; do
     assert_parent_unchanged || return 1
-    current=$(process_pid "$PKG.transport" || true)
+    current=$(process_pid "$PKG.transport") || return 1
     if single_pid "$current" && [ "$current" != "$old" ] && payload_ok &&
-       [ "$(process_pid "$PKG.transport" || true)" = "$current" ]; then
+       [ "$(process_pid "$PKG.transport")" = "$current" ]; then
       assert_parent_unchanged || return 1
       echo "A1 recovered payload: parent=$PARENT_PID old_child=$old new_child=$current"
       return 0
@@ -476,15 +482,34 @@ await_replacement_payload() {
   return 1
 }
 
-# Kill precisely the enrolled application's current transport child.
-# run-as is permitted only for this CI debug APK; do not kill the package or
-# its parent, and never send a production command to induce this fault.
+# API 30 SELinux rejects a run-as shell signalling the app even with the
+# same UID. Use root adb ONLY on the disposable, debuggable emulator.
+# Do not change SELinux, application privileges, or the production watchdog.
+case "$(adb get-serialno)" in
+  emulator-[0-9]*) ;;
+  *) echo 'Fault injection requires an emulator adb serial' >&2; exit 2 ;;
+esac
+[ "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1 ]
+[ "$(adb shell getprop ro.debuggable | tr -d '\r')" = 1 ]
+FAULT_ADB_ROOT=1
+timeout 30 adb root
+timeout 30 adb wait-for-device
+[ "$(adb shell id -u | tr -d '\r')" = 0 ]
+assert_parent_unchanged
+payload_ok
+
+# Kill only the exact current transport child, never the package or parent.
 for cycle in 1 2 3; do
   OLD_CHILD=$(process_pid "$PKG.transport")
   single_pid "$OLD_CHILD"
   assert_parent_unchanged
   payload_ok
-  adb shell -T "run-as $PKG sh -c 'test \"\$(pidof $PKG.transport)\" = \"$OLD_CHILD\" && kill -KILL $OLD_CHILD'"
+  [ "$OLD_CHILD" != "$PARENT_PID" ]
+  if ! adb shell -T "test \"\$(pidof $PKG.transport)\" = \"$OLD_CHILD\" && test \"\$(pidof $PKG)\" = \"$PARENT_PID\" && kill -KILL $OLD_CHILD"; then
+    echo "A1 test-only SIGKILL injection failed, cycle=$cycle" >&2
+    fault_evidence
+    exit 1
+  fi
   STARTED=$SECONDS
   if ! await_replacement_payload "$OLD_CHILD"; then
     echo "A1 child crash recovery failed, cycle=$cycle" >&2
@@ -493,6 +518,12 @@ for cycle in 1 2 3; do
   fi
   echo "A1 PASS: live transport SIGKILL cycle=$cycle recovery_seconds=$((SECONDS - STARTED))"
 done
+timeout 30 adb unroot
+timeout 30 adb wait-for-device
+[ "$(adb shell id -u | tr -d '\r')" = 2000 ]
+FAULT_ADB_ROOT=0
+assert_parent_unchanged
+payload_ok
 
 # Drop both directions of the loopback SSH connection without a TCP RST.
 # Keep the fault active until the original child is gone, proving it retired
@@ -507,7 +538,7 @@ DEADLINE=$((SECONDS + 100))
 RETIRED=0
 while [ "$SECONDS" -lt "$DEADLINE" ]; do
   assert_parent_unchanged
-  CURRENT_CHILD=$(process_pid "$PKG.transport" || true)
+  CURRENT_CHILD=$(process_pid "$PKG.transport")
   if [ -z "$CURRENT_CHILD" ] ||
      { single_pid "$CURRENT_CHILD" && [ "$CURRENT_CHILD" != "$OLD_CHILD" ]; }; then
     RETIRED=1
