@@ -75,6 +75,7 @@ internal object SshjKeystoreQualification {
             assertTrue("Positive check must reach pinned host verification", verifiedCalls.get() > 0)
             ssh.authPublickey(profile.username, ssh.loadKeys(KeyPair(publicKey, privateKey)))
             assertTrue("OpenSSH must accept the original Android Keystore key", ssh.isAuthenticated)
+            SshjDirectSocksQualification.verify(ssh, profile)
         }
         assertArrayEquals(original, AndroidKeystoreIdentity.getExisting(context).getPublicKeyBlob())
         val after = requireNotNull(DirectBootTunnelProfile.load(context))

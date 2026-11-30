@@ -229,6 +229,7 @@ unset DISPLAY_CODE
 printf '%s\n%s\n%s\n' "$SETUP_USER" "$PIN" "$FINGERPRINT" |
   adb shell -T "run-as $PKG sh -c 'umask 077 && cat > files/a1-ci-invitation && chmod 600 files/a1-ci-invitation'"
 unset PIN CODE
+adb shell -T "run-as $PKG rm -f files/a1-ci-production-tunnel-ready"
 run_test a1_2_realPinSftpApprovalAndPersistentKeystoreTunnel &
 TEST_PID=$!
 wait_app_marker a1-ci-key-uploaded
@@ -254,6 +255,10 @@ print(data['remote_port'])
 PY
 )
 
+# The experimental SSHJ fixture temporarily uses the same approved port.
+# Do not count its traffic as the production foreground-service check or
+# inject extra channels into its exact capacity assertions.
+wait_app_marker a1-ci-production-tunnel-ready
 # CI host -> SSH -R -> Android SOCKS5 -> emulator 10.0.2.2 -> CI HTTP.
 SUCCESS=0
 for i in $(seq 1 30); do

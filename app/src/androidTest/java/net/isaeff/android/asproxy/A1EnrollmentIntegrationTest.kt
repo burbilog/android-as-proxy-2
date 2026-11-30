@@ -397,6 +397,9 @@ class A1EnrollmentIntegrationTest {
         }
         assertEquals(ConnectionState.CONNECTED, ConnectionStateHolder.connectionState.value)
         Log.i("AAP2-A1", "A1_PIN_SFTP_APPROVAL_KEYSTORE_R_READY remote=" + profile.remotePort)
+        // Host probes must not race the temporary SSHJ listener using the
+        // same assigned port. Publish only after the JSch service is ready.
+        File(context.filesDir, "a1-ci-production-tunnel-ready").writeText("ready\n")
         // Keep the instrumented target process alive while the CI host curls
         // through this real Android foreground SOCKS and then revokes it.
         // Android's test runner can stop the target process after a test ends,
