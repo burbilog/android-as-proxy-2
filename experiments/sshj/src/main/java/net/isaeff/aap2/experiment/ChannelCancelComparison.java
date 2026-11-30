@@ -12,6 +12,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.Set;
+import java.util.HashSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -140,7 +141,10 @@ public final class ChannelCancelComparison {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) throw new IllegalArgumentException("user ssh-port remote-port fixture");
+        if (args.length != 5 || !("observe".equals(args[4]) || "escalate".equals(args[4])))
+            throw new IllegalArgumentException("user ssh-port remote-port fixture observe|escalate");
+        boolean escalate = "escalate".equals(args[4]);
+        Set<Thread> baseline = new HashSet<>(Thread.getAllStackTraces().keySet());
         File dir = new File(args[3]);
         int port = Integer.parseInt(args[2]);
         DefaultConfig config = new DefaultConfig();
@@ -153,11 +157,17 @@ public final class ChannelCancelComparison {
                 System.out.println("SINGLE_CANCEL_DISCONNECT reason=" + reason + " message=" + message));
         Fixture fixture = new Fixture();
         Thread closer = null;
+        boolean escalationVerified = false;
+        Set<Thread> library = new HashSet<>();
         try {
             ssh.loadKnownHosts(new File(dir, "known_hosts"));
             ssh.connect(HOST, Integer.parseInt(args[1]));
             ssh.authPublickey(args[0], ssh.loadKeys(new File(dir, "client").getPath()));
             ssh.getRemotePortForwarder().bind(new RemotePortForwarder.Forward(HOST, port), fixture::accept);
+            for (Thread t : Thread.getAllStackTraces().keySet()) {
+                if (!baseline.contains(t) && t.getName().contains("sshj-Reader")) library.add(t);
+            }
+            check(!library.isEmpty(), "no reader captured");
             try (Socket sibling = open(port, 'E'); Socket stopped = open(port, 'W')) {
                 long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
                 while (!windowWait(fixture.writer.get())) {
@@ -193,6 +203,34 @@ public final class ChannelCancelComparison {
                         for (StackTraceElement frame : t.getStackTrace())
                             System.out.println("  at " + frame);
                     }
+                    if (escalate) {
+                        check(ssh.getConnection().get(channel.getID()) == channel,
+                                "pending channel no longer registered");
+                        check(!close.isDone(), "close no longer pending");
+                        probe(sibling, 31);
+                        // Do not release the stopped peer or reuse its slot.
+                        // Retire the whole transport before opening a new one.
+                        fixture.aborted.set(true);
+                        factory.socket.close();
+                        for (Thread worker : fixture.workers) worker.interrupt();
+                        closer.interrupt();
+                        Set<Thread> owned = new HashSet<>(library);
+                        owned.addAll(fixture.workers);
+                        owned.addAll(fixture.openers);
+                        owned.add(closer);
+                        long retireBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        for (Thread t : owned) {
+                            long left = retireBy - System.nanoTime();
+                            if (left > 0) t.join(Math.max(1, TimeUnit.NANOSECONDS.toMillis(left)));
+                        }
+                        for (Thread t : owned) check(!t.isAlive(), "surviving task " + t.getName());
+                        for (Integer id : fixture.ids)
+                            check(ssh.getConnection().get(id) == null, "old channel still registered");
+                        check(fixture.failures.get() == 0, "unexpected worker failure");
+                        check(sibling.getInputStream().read() == -1, "old sibling not closed");
+                        System.out.println("SINGLE_CANCEL_ESCALATION old_tasks=exited old_channels=0 sibling=closed stopped_peer_not_released=true");
+                        escalationVerified = true;
+                    } else {
                     // Preserve the failed gate, but test if a healthy
                     // sibling still responds while the close is pending.
                     try {
@@ -211,7 +249,9 @@ public final class ChannelCancelComparison {
                         System.out.println("SINGLE_CANCEL_AFTER_PEER_CLOSE closer=failed " + e);
                     }
                     throw timeout;
+                    }
                 }
+                if (!escalationVerified) {
                 closer.join(1000);
                 check(!closer.isAlive(), "channel closer did not exit");
                 check(ssh.getConnection().get(channel.getID()) == null, "cancelled channel still registered");
@@ -223,6 +263,7 @@ public final class ChannelCancelComparison {
                 }
                 finish(sibling);
                 System.out.println("SINGLE_CANCEL_RESULT writer=exited channel=retired old_sibling=verified new_channel=verified transport=connected");
+                }
             }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (true) {
@@ -243,6 +284,34 @@ public final class ChannelCancelComparison {
             factory.socket.close();
             for (Thread t : fixture.workers) t.interrupt();
             if (closer != null) closer.interrupt();
+        }
+        if (escalate && escalationVerified) {
+            Fixture replacement = new Fixture();
+            try (SSHClient fresh = new SSHClient()) {
+                fresh.loadKnownHosts(new File(dir, "known_hosts"));
+                fresh.setConnectTimeout(TIMEOUT);
+                fresh.connect(HOST, Integer.parseInt(args[1]));
+                fresh.authPublickey(args[0], fresh.loadKeys(new File(dir, "client").getPath()));
+                fresh.getRemotePortForwarder().bind(new RemotePortForwarder.Forward(HOST, port), replacement::accept);
+                try (Socket client = open(port, 'E')) {
+                    probe(client, 57);
+                    finish(client);
+                }
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (true) {
+                    boolean live = false;
+                    for (Thread t : replacement.workers) live |= t.isAlive();
+                    for (Thread t : replacement.openers) live |= t.isAlive();
+                    for (Integer id : replacement.ids) live |= fresh.getConnection().get(id) != null;
+                    if (!live) break;
+                    check(System.nanoTime() < end, "replacement channel survived");
+                    Thread.sleep(20);
+                }
+                check(replacement.failures.get() == 0 && replacement.count.get() == 1, "replacement failure");
+            }
+            System.out.println("SINGLE_CANCEL_RECOVERY new_generation=verified same_port=true");
+        } else if (escalate) {
+            System.out.println("SINGLE_CANCEL_RECOVERY escalation_not_needed=true");
         }
     }
 }
