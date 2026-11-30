@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- A disposable parent Binder owner used only by instrumentation tests. -->
+        <service
+            android:name="net.isaeff.android.asproxy.TransportParentTokenTestService"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="false"
+            android:process=":transport-test-parent"
+            android:stopWithTask="false" />
+    </application>
+</manifest>
