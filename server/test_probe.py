@@ -86,7 +86,7 @@ class SocksConnectProbeTests(unittest.TestCase):
         cases = (
             ('192.0.2.9', b'\x01\xc0\x00\x02\x09'),
             ('2001:db8::1', b'\x04' + bytes.fromhex('20010db8000000000000000000000001')),
-            ('relay.example', b'\x03\x0brelay.example'),
+            ('relay.example', b'\x03\x0drelay.example'),
         )
         for host, encoded in cases:
             with self.subTest(host=host):
@@ -136,7 +136,14 @@ class SocksConnectProbeTests(unittest.TestCase):
                 with conn:
                     recv_exact(conn, 3)
                     conn.sendall(b'\x05\x00')
-                    recv_exact(conn, 10)
+                    head = recv_exact(conn, 4)
+                    if head[3] == 3:
+                        size = recv_exact(conn, 1)[0]
+                        recv_exact(conn, size + 2)
+                    elif head[3] == 1:
+                        recv_exact(conn, 6)
+                    elif head[3] == 4:
+                        recv_exact(conn, 18)
                     conn.sendall(b'\x05\x00')
             worker = threading.Thread(target=peer, daemon=True)
             worker.start()
