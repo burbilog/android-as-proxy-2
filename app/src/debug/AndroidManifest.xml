@@ -1,6 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
+        <!-- Separate disposable process so a test can kill only the parent Binder owner. -->
+        <service
+            android:name=".TransportParentTokenTestService"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="false"
+            android:process=":transport-test-parent"
+            android:stopWithTask="false" />
+
         <!-- Debug-only proof: real cold boot before the first unlock. -->
         <receiver
             android:name=".P0DirectBootReceiver"
