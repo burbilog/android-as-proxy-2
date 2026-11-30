@@ -37,14 +37,17 @@ class TransportProcessBoundaryTest {
     private data class Event(val what: Int, val data: Bundle)
 
     private data class Bound(
-        val messenger: Messenger,
-        val binder: IBinder,
+        private val messengerRef: AtomicReference<Messenger?>,
+        private val binderRef: AtomicReference<IBinder?>,
         val connection: ServiceConnection,
         val death: CountDownLatch,
         val reconnected: CountDownLatch,
         val reconnectedDeath: CountDownLatch,
         val connectionCount: AtomicInteger
-    )
+    ) {
+        val messenger: Messenger get() = requireNotNull(messengerRef.get())
+        val binder: IBinder get() = requireNotNull(binderRef.get())
+    }
 
     private fun callback(events: LinkedBlockingQueue<Event>) = Messenger(
         Handler(Looper.getMainLooper()) { message ->
@@ -98,8 +101,8 @@ class TransportProcessBoundaryTest {
             throw AssertionError("Could not attach Binder death recipient", it)
         }
         return Bound(
-            requireNotNull(messenger.get()),
-            requireNotNull(binder.get()),
+            messenger,
+            binder,
             connection,
             death,
             reconnected,
