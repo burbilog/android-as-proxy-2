@@ -1503,9 +1503,12 @@ def probe_enrollment(args):
         raise SetupError('probe timeout must be between 0.1 and 30 seconds')
     target_host = getattr(args, 'target_host', None)
     target_port = getattr(args, 'target_port', None)
-    mode = getattr(args, 'mode', 'echo')
+    requested_mode = getattr(args, 'mode', None)
+    mode = requested_mode or 'echo'
     if (target_host is None) != (target_port is None):
         raise SetupError('--target-host and --target-port must be supplied together')
+    if target_host is None and requested_mode is not None:
+        raise SetupError('--mode requires --target-host and --target-port')
     if target_host is not None:
         try:
             socks_target_address(target_host)
@@ -1836,8 +1839,8 @@ def main():
                     help='total socket deadline in seconds (0.1-30, default 5)')
     pr.add_argument('--target-host', help='optional explicit SOCKS CONNECT target; DNS is resolved by Android')
     pr.add_argument('--target-port', type=int, help='target TCP port; requires --target-host')
-    pr.add_argument('--mode', choices=('echo', 'ssh-banner'), default='echo',
-                    help='echo exact challenge bytes or verify an SSH-2.0 banner (default: echo)')
+    pr.add_argument('--mode', choices=('echo', 'ssh-banner'),
+                    help='echo exact challenge bytes or verify an SSH-2.0 banner (default with target: echo)')
     pr.set_defaults(func=probe_enrollment)
     rs = sub.add_parser('restart', help='inspect or explicitly terminate one approved SSH listener owner')
     rs.add_argument('enrollment_id', help='S2 enrollment ID (six digits or legacy hex)')
