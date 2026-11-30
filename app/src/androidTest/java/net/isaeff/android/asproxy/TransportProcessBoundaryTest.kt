@@ -27,6 +27,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(AndroidJUnit4::class)
@@ -39,7 +40,10 @@ class TransportProcessBoundaryTest {
         val messenger: Messenger,
         val binder: IBinder,
         val connection: ServiceConnection,
-        val death: CountDownLatch
+        val death: CountDownLatch,
+        val reconnected: CountDownLatch,
+        val reconnectedDeath: CountDownLatch,
+        val connectionCount: AtomicInteger
     )
 
     private fun callback(events: LinkedBlockingQueue<Event>) = Messenger(
@@ -52,15 +56,21 @@ class TransportProcessBoundaryTest {
     private fun bind(serviceClass: Class<out Service>): Bound {
         val connected = CountDownLatch(1)
         val death = CountDownLatch(1)
+        val reconnected = CountDownLatch(1)
+        val reconnectedDeath = CountDownLatch(1)
+        val connectionCount = AtomicInteger(0)
         val messenger = AtomicReference<Messenger?>()
         val binder = AtomicReference<IBinder?>()
         val failure = AtomicReference<Exception?>()
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: android.content.ComponentName, service: IBinder) {
                 try {
-                    service.linkToDeath({ death.countDown() }, 0)
+                    val ordinal = connectionCount.incrementAndGet()
+                    val deathLatch = if (ordinal == 1) death else reconnectedDeath
+                    service.linkToDeath({ deathLatch.countDown() }, 0)
                     binder.set(service)
                     messenger.set(Messenger(service))
+                    if (ordinal > 1) reconnected.countDown()
                 } catch (e: Exception) {
                     failure.set(e)
                 } finally {
@@ -91,7 +101,10 @@ class TransportProcessBoundaryTest {
             requireNotNull(messenger.get()),
             requireNotNull(binder.get()),
             connection,
-            death
+            death,
+            reconnected,
+            reconnectedDeath,
+            connectionCount
         )
     }
 
@@ -288,6 +301,52 @@ class TransportProcessBoundaryTest {
             assertTrue(
                 "Child Binder did not die after valid STOP",
                 child.death.await(10, TimeUnit.SECONDS)
+            )
+        } finally {
+            runCatching { context.unbindService(child.connection) }
+        }
+    }
+
+    @Test
+    fun androidRebindsAfterChildDeathAndParentMustUnbindTheNewInstance() {
+        val events = LinkedBlockingQueue<Event>()
+        val parentCallback = callback(events)
+        val generation = UUID.randomUUID().toString()
+        val child = bind(TransportExecutorService::class.java)
+        try {
+            child.messenger.send(
+                command(TransportIpc.ATTACH_PARENT, parentCallback, generation)
+            )
+            await(events, TransportIpc.PARENT_ATTACHED)
+
+            child.messenger.send(command(TransportIpc.IDENTIFY, parentCallback))
+            val oldPid = await(events, TransportIpc.INFO).data
+                .getInt(TransportIpc.KEY_PID)
+
+            child.messenger.send(command(TransportIpc.STOP, parentCallback, generation))
+            await(events, TransportIpc.STOP_ACCEPTED)
+            assertTrue("Original child process did not die",
+                child.death.await(10, TimeUnit.SECONDS))
+
+            // Android keeps a BIND_AUTO_CREATE binding alive after process death
+            // and may reconnect it to a freshly created service process. The
+            // parent must unbind this stale connection before starting a new generation.
+            assertTrue(
+                "Android did not reconnect the still-active bound service",
+                child.reconnected.await(10, TimeUnit.SECONDS)
+            )
+            child.messenger.send(command(TransportIpc.IDENTIFY, parentCallback))
+            val newPid = await(events, TransportIpc.INFO).data
+                .getInt(TransportIpc.KEY_PID)
+            assertNotEquals("Rebound service must be a fresh child process", oldPid, newPid)
+
+            child.messenger.send(command(TransportIpc.STOP, parentCallback, generation))
+            awaitError(events, TransportIpc.ERROR_BAD_GENERATION)
+
+            context.unbindService(child.connection)
+            assertTrue(
+                "Recreated child did not die after parent unbound the stale service",
+                child.reconnectedDeath.await(10, TimeUnit.SECONDS)
             )
         } finally {
             runCatching { context.unbindService(child.connection) }
