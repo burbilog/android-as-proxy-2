@@ -33,11 +33,13 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class TransportProcessBoundaryTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val testContext get() = InstrumentationRegistry.getInstrumentation().context
 
     private data class Event(val what: Int, val data: Bundle)
 
     private data class Bound(
-        private val messengerRef: AtomicReference<Messenger?>,
+        val boundContext: Context,
+        private val messengerRef: AtomicReference<Messenger?>
         private val binderRef: AtomicReference<IBinder?>,
         val connection: ServiceConnection,
         val death: CountDownLatch,
@@ -56,7 +58,10 @@ class TransportProcessBoundaryTest {
         }
     )
 
-    private fun bind(serviceClass: Class<out Service>): Bound {
+    private fun bind(
+        serviceClass: Class<out Service>,
+        bindContext: Context = context
+    ): Bound {
         val connected = CountDownLatch(1)
         val death = CountDownLatch(1)
         val disconnected = CountDownLatch(1)
@@ -104,6 +109,7 @@ class TransportProcessBoundaryTest {
             throw AssertionError("Could not attach Binder death recipient", it)
         }
         return Bound(
+            bindContext,
             messenger,
             binder,
             connection,
@@ -115,7 +121,7 @@ class TransportProcessBoundaryTest {
     }
 
     private fun unbindAndAwaitReboundDeath(bound: Bound) {
-        runCatching { context.unbindService(bound.connection) }
+        runCatching { bound.boundContext.unbindService(bound.connection) }
         // Allow a Binder callback already queued by ActivityManager to arrive.
         if (bound.reconnected.await(1, TimeUnit.SECONDS)) {
             assertTrue(
@@ -387,7 +393,7 @@ class TransportProcessBoundaryTest {
         val events = LinkedBlockingQueue<Event>()
         val testObserver = callback(events)
         val generation = UUID.randomUUID().toString()
-        val parent = bind(TransportParentTokenTestService::class.java)
+        val parent = bind(TransportParentTokenTestService::class.java, testContext)
         val child = bind(TransportExecutorService::class.java)
         try {
             parent.messenger.send(
