@@ -208,7 +208,8 @@ class TransportProcessBoundaryTest {
         }
         val deadline = SystemClock.elapsedRealtime() + 30_000L
         while (SystemClock.elapsedRealtime() < deadline &&
-            ConnectionStateHolder.connectionState.value != ConnectionState.DISCONNECTED) {
+            (ConnectionStateHolder.connectionState.value != ConnectionState.DISCONNECTED ||
+                DirectBootTunnelProfile.wantsConnection(context))) {
             Thread.sleep(100)
         }
         assertEquals("Foreground supervisor did not finish child retirement",
