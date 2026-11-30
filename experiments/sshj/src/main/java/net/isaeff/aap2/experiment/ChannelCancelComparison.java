@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -148,6 +149,8 @@ public final class ChannelCancelComparison {
         TransportAbortComparison.OwnedFactory factory = new TransportAbortComparison.OwnedFactory();
         ssh.setSocketFactory(factory);
         ssh.setConnectTimeout(TIMEOUT);
+        ssh.getTransport().setDisconnectListener((reason, message) ->
+                System.out.println("SINGLE_CANCEL_DISCONNECT reason=" + reason + " message=" + message));
         Fixture fixture = new Fixture();
         Thread closer = null;
         try {
@@ -179,7 +182,36 @@ public final class ChannelCancelComparison {
                 closer.start();
                 // Deliberately do NOT drain or close the stopped TCP peer
                 // until channel retirement has been verified.
-                close.get(5, TimeUnit.SECONDS);
+                try {
+                    close.get(5, TimeUnit.SECONDS);
+                } catch (TimeoutException timeout) {
+                    System.out.println("SINGLE_CANCEL_TIMEOUT channel=" + channel.getID());
+                    for (Thread t : Thread.getAllStackTraces().keySet()) {
+                        if (!t.isAlive() || !(t == closer || fixture.workers.contains(t)
+                                || t.getName().contains("sshj-Reader"))) continue;
+                        System.out.println("SINGLE_CANCEL_SURVIVOR " + t.getName() + " " + t.getState());
+                        for (StackTraceElement frame : t.getStackTrace())
+                            System.out.println("  at " + frame);
+                    }
+                    // Preserve the failed gate, but test if a healthy
+                    // sibling still responds while the close is pending.
+                    try {
+                        probe(sibling, 31);
+                        System.out.println("SINGLE_CANCEL_PENDING sibling=verified");
+                    } catch (Exception | AssertionError e) {
+                        System.out.println("SINGLE_CANCEL_PENDING sibling=failed " + e);
+                    }
+                    // Diagnostic only: release the stalled peer after the
+                    // timeout to distinguish server drain from a local lock.
+                    stopped.close();
+                    try {
+                        close.get(5, TimeUnit.SECONDS);
+                        System.out.println("SINGLE_CANCEL_AFTER_PEER_CLOSE closer=returned");
+                    } catch (Exception e) {
+                        System.out.println("SINGLE_CANCEL_AFTER_PEER_CLOSE closer=failed " + e);
+                    }
+                    throw timeout;
+                }
                 closer.join(1000);
                 check(!closer.isAlive(), "channel closer did not exit");
                 check(ssh.getConnection().get(channel.getID()) == null, "cancelled channel still registered");
