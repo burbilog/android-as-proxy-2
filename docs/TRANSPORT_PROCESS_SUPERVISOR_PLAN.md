@@ -342,6 +342,8 @@ These are single emulator observations, not device acceptance values or a memory
 
 Separate RC3 gate: the same A1 run completed successfully, but the optional real-SSH half-close test still emitted the existing warning that both half-close directions were not verified. It remains an independent candidate-readiness blocker and is not waived by this process-spike result.
 
+A follow-up CI workflow now runs the full A1 scenario on Android API 30 and API 34 emulators in parallel (run 46464102884). This is emulator coverage only; it does not substitute for physical TC21 / Cruise2 validation.
+
 Still required before Phase 2 exit:
 - verify the newly added strict 2-second blocked-worker shutdown bound and capture actual startup / shutdown metrics in CI;
 - test on Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including PSS, importance, Binder death/rebind timing and Direct Boot;
