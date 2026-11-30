@@ -2,6 +2,8 @@ package net.isaeff.android.asproxy
 
 import java.io.DataInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -44,7 +46,9 @@ class Socks5ProxyServer internal constructor(
     private val dnsTimeoutMs: Long = 15_000L,
     private val writeStallMs: Long = 180_000L,
     private val nowNs: () -> Long = System::nanoTime,
-    private val onAcceptFailure: (() -> Unit)? = null
+    private val onAcceptFailure: (() -> Unit)? = null,
+    // Experimental branch only: retain the TCP entry path unchanged by default.
+    private val directIngress: Boolean = false
 ) : AutoCloseable {
     init {
         require(maxConnections in 1..Int.MAX_VALUE / 2)
@@ -130,7 +134,30 @@ class Socks5ProxyServer internal constructor(
             terminations.toMap())
     }
 
-    private class Connection(val client: Socket, val acceptedNs: Long) {
+    /** Experimental client endpoint: no fictitious Socket or local TCP hop. */
+    internal interface ClientEndpoint : AutoCloseable {
+        fun prepare(handshakeTimeoutMs: Int)
+        fun finishHandshake()
+        fun getInputStream(): InputStream
+        fun getOutputStream(): OutputStream
+        fun shutdownOutput()
+        override fun close()
+    }
+
+    private class TcpClient(private val socket: Socket) : ClientEndpoint {
+        override fun prepare(handshakeTimeoutMs: Int) {
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.soTimeout = handshakeTimeoutMs
+        }
+        override fun finishHandshake() { socket.soTimeout = 0 }
+        override fun getInputStream() = socket.getInputStream()
+        override fun getOutputStream() = socket.getOutputStream()
+        override fun shutdownOutput() = socket.shutdownOutput()
+        override fun close() = socket.close()
+    }
+
+    private class Connection(val client: ClientEndpoint, val acceptedNs: Long) {
         var phase = Phase.HANDSHAKE
         var phaseStartedNs = acceptedNs
         val up = Direction(acceptedNs)
@@ -163,6 +190,22 @@ class Socks5ProxyServer internal constructor(
     val boundPort: Int get() = listener?.localPort ?: throw IllegalStateException("Not started")
 
     fun start() {
+        if (directIngress) {
+            synchronized(registryLock) {
+                if (running) return
+                check(!sealed && !workers.isShutdown)
+                val scanner = Thread(::scanLoop, "AAP2-socks-timeouts").apply { isDaemon = true }
+                running = true
+                try {
+                    scanner.start()
+                    scannerThread = scanner
+                } catch (e: RuntimeException) {
+                    running = false
+                    throw e
+                }
+            }
+            return
+        }
         synchronized(registryLock) {
             if (running) return
             check(!sealed && !starting && !workers.isShutdown) { "SOCKS server cannot be started" }
@@ -213,7 +256,7 @@ class Socks5ProxyServer internal constructor(
                     synchronized(registryLock) {
                         if (!sealed) {
                             if (connections.size < maxConnections) {
-                                connection = Connection(client, nowNs()).also { connections.add(it) }
+                                connection = Connection(TcpClient(client), nowNs()).also { connections.add(it) }
                                 acceptedCounter++
                             } else {
                                 rejected = rejectedCounter.incrementAndGet()
@@ -243,6 +286,35 @@ class Socks5ProxyServer internal constructor(
                 return
             }
         }
+    }
+
+    /**
+     * Experimental channel admission. A true return transfers endpoint ownership
+     * even if worker submission fails; false leaves rejection to the caller.
+     * prepare (channel confirmation) is run only after reserving the slot.
+     * Channel-specific bounded abort/close semantics are a separate gate.
+     */
+    internal fun admitDirect(client: ClientEndpoint): Boolean {
+        check(directIngress)
+        var rejected = 0L
+        val connection = synchronized(registryLock) {
+            if (!running || sealed) null
+            else if (connections.size >= maxConnections) {
+                rejected = rejectedCounter.incrementAndGet()
+                null
+            } else Connection(client, nowNs()).also {
+                connections.add(it)
+                acceptedCounter++
+            }
+        }
+        if (connection == null) {
+            if (rejected != 0L && (rejected == 1L || rejected % 32L == 0L)) {
+                try { onConnectionLimit?.invoke(rejected) } catch (_: RuntimeException) { }
+            }
+            return false
+        }
+        submitOwned(connection) { handleClient(connection) }
+        return true
     }
 
     // execute(), rather than submit(), lets shutdownNow() return our actual
@@ -344,8 +416,9 @@ class Socks5ProxyServer internal constructor(
     private fun closeOwnedSockets(connection: Connection) {
         val peer = synchronized(registryLock) { connection.peer }
         try {
-            closeQuietly(connection.client)
-            peer?.let(::closeQuietly)
+            if (directIngress) peer?.let(::closeQuietly)
+            try { connection.client.close() } catch (_: IOException) { }
+            if (!directIngress) peer?.let(::closeQuietly)
         } finally {
             synchronized(registryLock) {
                 connection.socketsClosed = true
@@ -451,9 +524,7 @@ class Socks5ProxyServer internal constructor(
     private fun handleClient(connection: Connection) {
         val client = connection.client
         try {
-            client.tcpNoDelay = true
-            client.keepAlive = true
-            client.soTimeout = handshakeTimeoutMs // Handshake only; not a relay idle timeout.
+            client.prepare(handshakeTimeoutMs)
             val input = DataInputStream(client.getInputStream())
             val output = client.getOutputStream()
 
@@ -549,13 +620,13 @@ class Socks5ProxyServer internal constructor(
 
             // Scanner owns half-close and write deadlines. A fully open
             // idle relay has no read timeout.
-            client.soTimeout = 0
+            client.finishHandshake()
             peer.soTimeout = 0
             if (!beginRelay(connection)) return
             if (!submitOwned(connection) {
-                    copy(connection, peer, client, connection.down, downlinkCounter)
+                    copy(connection, TcpClient(peer), client, connection.down, downlinkCounter)
                 }) return
-            copy(connection, client, peer, connection.up, uplinkCounter)
+            copy(connection, client, TcpClient(peer), connection.up, uplinkCounter)
         } catch (_: SocketTimeoutException) {
             requestClose(connection, CloseReason.HANDSHAKE_TIMEOUT)
         } catch (_: IOException) {
@@ -604,7 +675,7 @@ class Socks5ProxyServer internal constructor(
     }
 
     private fun copy(
-        connection: Connection, source: Socket, destination: Socket,
+        connection: Connection, source: ClientEndpoint, destination: ClientEndpoint,
         direction: Direction, byteCount: AtomicLong
     ) {
         val buffer = ByteArray(64 * 1024)
