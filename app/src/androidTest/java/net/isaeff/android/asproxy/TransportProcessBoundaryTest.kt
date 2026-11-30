@@ -195,6 +195,38 @@ class TransportProcessBoundaryTest {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun runningService(className: String): ActivityManager.RunningServiceInfo? {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        return manager.getRunningServices(Int.MAX_VALUE)
+            .firstOrNull { it.service.className == className }
+    }
+
+    private fun isProcessRunning(processName: String): Boolean {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        return manager.runningAppProcesses?.any { it.processName == processName } == true
+    }
+
+    private fun processImportance(pid: Int): Int {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        return manager.runningAppProcesses?.firstOrNull { it.pid == pid }?.importance ?: -1
+    }
+
+    private suspend fun awaitForegroundSupervisor(timeoutMs: Long) {
+        withTimeout(timeoutMs) {
+            while (true) {
+                val parent = runningService(SocksForegroundService::class.java.name)
+                val child = runningService(TransportExecutorService::class.java.name)
+                if (DirectBootTunnelProfile.wantsConnection(context) &&
+                    parent?.foreground == true &&
+                    child != null && child.clientCount > 0) {
+                    return@withTimeout
+                }
+                delay(250)
+            }
+        }
+    }
+
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
@@ -203,20 +235,33 @@ class TransportProcessBoundaryTest {
     fun measureActiveTransportChildWhileParentForegroundServiceRuns() = runBlocking<Unit> {
         assertTrue("A1 requires an enrolled Direct Boot profile",
             DirectBootTunnelProfile.hasProfile(context))
+
+        val parentName = SocksForegroundService::class.java.name
+        val childName = TransportExecutorService::class.java.name
+        val parentBefore = runningService(parentName)
+        val childBefore = runningService(childName)
         if (!DirectBootTunnelProfile.wantsConnection(context) ||
-            ConnectionStateHolder.connectionState.value != ConnectionState.CONNECTED) {
+            parentBefore?.foreground != true ||
+            childBefore == null || childBefore.clientCount == 0) {
             val intent = Intent(context, SocksForegroundService::class.java).apply {
                 action = SocksForegroundService.ACTION_START
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
             else context.startService(intent)
         }
-        withTimeout(60_000) {
-            while (!DirectBootTunnelProfile.wantsConnection(context) ||
-                ConnectionStateHolder.connectionState.value != ConnectionState.CONNECTED) {
-                delay(250)
-            }
-        }
+
+        // ConnectionStateHolder is process-local. Instrumentation runs in a
+        // separate process, so observe Android's real service and Binder
+        // client state rather than reading an unrelated StateFlow instance.
+        awaitForegroundSupervisor(60_000L)
+        val parentService = requireNotNull(runningService(parentName))
+        val childService = requireNotNull(runningService(childName))
+        assertTrue("SocksForegroundService must be foreground", parentService.foreground)
+        assertTrue("Transport child must be bound by the parent supervisor",
+            childService.clientCount > 0)
+        val parentImportance = processImportance(parentService.pid)
+        assertTrue("Parent FGS process importance: $parentImportance",
+            parentImportance in 0..ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE)
 
         val events = LinkedBlockingQueue<Event>()
         val parentCallback = callback(events)
@@ -232,16 +277,15 @@ class TransportProcessBoundaryTest {
             val childPid = info.getInt(TransportIpc.KEY_PID)
             assertNotEquals(Process.myPid(), childPid)
 
-            val activityManager =
-                context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val childPssKb = activityManager.getProcessMemoryInfo(intArrayOf(childPid))
+            val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val childPssKb = manager.getProcessMemoryInfo(intArrayOf(childPid))
                 .firstOrNull()?.totalPss ?: -1
-            val childImportance = activityManager.runningAppProcesses
-                ?.firstOrNull { it.pid == childPid }?.importance ?: -1
+            val childImportance = processImportance(childPid)
             assertTrue("Bound child must not be cached while parent FGS is active: $childImportance",
                 childImportance in 0..ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE)
             Log.i("AAP2-TRANSPORT-P0",
-                "PARENT_FGS_ACTIVE=true BIND_MS=$bindDurationMs CHILD_PID=$childPid " +
+                "PARENT_FGS_ACTIVE=true TEST_ATTACH_BIND_MS=$bindDurationMs " +
+                    "PARENT_IMPORTANCE=$parentImportance CHILD_PID=$childPid " +
                     "CHILD_PSS_KB=$childPssKb CHILD_IMPORTANCE=$childImportance")
         } finally {
             // The main supervisor remains bound and retains ownership.
@@ -250,37 +294,32 @@ class TransportProcessBoundaryTest {
     }
 
     @Test
-    fun stopForegroundSupervisorBeforeStandaloneChildLifecycleTests() {
+    fun stopForegroundSupervisorBeforeStandaloneChildLifecycleTests() = runBlocking<Unit> {
         assertTrue("A1 requires an enrolled Direct Boot profile",
             DirectBootTunnelProfile.hasProfile(context))
+        val parentName = SocksForegroundService::class.java.name
         if (DirectBootTunnelProfile.wantsConnection(context) ||
-            ConnectionStateHolder.connectionState.value != ConnectionState.DISCONNECTED) {
+            runningService(parentName) != null) {
             context.startService(Intent(context, SocksForegroundService::class.java).apply {
                 action = SocksForegroundService.ACTION_STOP
             })
         }
-        val deadline = SystemClock.elapsedRealtime() + 30_000L
-        while (SystemClock.elapsedRealtime() < deadline &&
-            (ConnectionStateHolder.connectionState.value != ConnectionState.DISCONNECTED ||
-                DirectBootTunnelProfile.wantsConnection(context))) {
-            Thread.sleep(100)
+
+        withTimeout(30_000L) {
+            while (DirectBootTunnelProfile.wantsConnection(context) ||
+                runningService(parentName) != null) {
+                delay(100)
+            }
         }
-        assertEquals("Foreground supervisor did not finish child retirement",
-            ConnectionState.DISCONNECTED, ConnectionStateHolder.connectionState.value)
         assertFalse("Standalone child tests require desired_running=false",
             DirectBootTunnelProfile.wantsConnection(context))
 
         val processName = context.packageName + ".transport"
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val processDeadline = SystemClock.elapsedRealtime() + 10_000L
-        while (SystemClock.elapsedRealtime() < processDeadline) {
-            val alive = activityManager.runningAppProcesses
-                ?.any { it.processName == processName } == true
-            if (!alive) break
-            Thread.sleep(100)
+        withTimeout(10_000L) {
+            while (isProcessRunning(processName)) delay(100)
         }
         assertFalse("Transport process survived confirmed foreground-service STOP",
-            activityManager.runningAppProcesses?.any { it.processName == processName } == true)
+            isProcessRunning(processName))
         Log.i("AAP2-TRANSPORT-P0", "FOREGROUND_SUPERVISOR_PAUSED_FOR_ISOLATED_TESTS")
     }
 
@@ -292,12 +331,13 @@ class TransportProcessBoundaryTest {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
         else context.startService(intent)
-        withTimeout(45_000) {
-            while (ConnectionStateHolder.connectionState.value != ConnectionState.CONNECTED)
-                delay(250)
-        }
+        awaitForegroundSupervisor(60_000L)
         assertTrue("Explicit restart did not restore desired_running",
             DirectBootTunnelProfile.wantsConnection(context))
+        assertTrue("Foreground service did not resume",
+            runningService(SocksForegroundService::class.java.name)?.foreground == true)
+        assertTrue("Transport child was not rebound by the supervisor",
+            (runningService(TransportExecutorService::class.java.name)?.clientCount ?: 0) > 0)
         Log.i("AAP2-TRANSPORT-P0", "FOREGROUND_SUPERVISOR_RESUMED_AFTER_ISOLATED_TESTS")
     }
 

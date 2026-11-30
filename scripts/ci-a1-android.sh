@@ -356,7 +356,7 @@ run_test resumeForegroundSupervisorAfterStandaloneChildLifecycleTests "$TRANSPOR
 # so a green process-boundary suite cannot silently omit its feasibility data.
 TRANSPORT_LOGS=$(adb logcat -d -s AAP2-TRANSPORT-P0)
 printf '%s\\n' "$TRANSPORT_LOGS"
-for marker in 'BIND_MS=' 'CHILD_PSS_KB=' 'CHILD_IMPORTANCE=' 'BLOCKED_WORKER_STOP_TO_DEATH_MS='; do
+for marker in 'TEST_ATTACH_BIND_MS=' 'CHILD_PSS_KB=' 'CHILD_IMPORTANCE=' 'BLOCKED_WORKER_STOP_TO_DEATH_MS='; do
   grep -q "$marker" <<<"$TRANSPORT_LOGS" || {
     echo "Missing transport process measurement: $marker" >&2
     exit 1
