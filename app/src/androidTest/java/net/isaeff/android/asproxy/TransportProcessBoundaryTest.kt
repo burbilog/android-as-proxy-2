@@ -146,11 +146,11 @@ class TransportProcessBoundaryTest {
     }
 
     private fun await(events: LinkedBlockingQueue<Event>, what: Int, seconds: Long = 5): Event {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+        val deadline = SystemClock.elapsedRealtimeNanos() + TimeUnit.SECONDS.toNanos(seconds)
         val deferred = mutableListOf<Event>()
         try {
             while (true) {
-                val remaining = deadline - System.nanoTime()
+                val remaining = deadline - SystemClock.elapsedRealtimeNanos()
                 check(remaining > 0) { "Timed out waiting for IPC message " + what }
                 val event = events.poll(remaining, TimeUnit.NANOSECONDS)
                     ?: error("Timed out waiting for IPC message " + what)
@@ -171,9 +171,9 @@ class TransportProcessBoundaryTest {
         expectedCode: String,
         seconds: Long = 5
     ): Event {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+        val deadline = SystemClock.elapsedRealtimeNanos() + TimeUnit.SECONDS.toNanos(seconds)
         while (true) {
-            val remaining = deadline - System.nanoTime()
+            val remaining = deadline - SystemClock.elapsedRealtimeNanos()
             check(remaining > 0) { "Timed out waiting for IPC error " + expectedCode }
             val event = events.poll(remaining, TimeUnit.NANOSECONDS)
                 ?: error("Timed out waiting for IPC error " + expectedCode)
@@ -508,7 +508,7 @@ class TransportProcessBoundaryTest {
             assertTrue("Child did not self-terminate after parent lifetime-token death",
                 child.death.await(10, TimeUnit.SECONDS))
         } finally {
-            runCatching { context.unbindService(child.connection) }
+            unbindAndAwaitReboundDeath(child)
             unbindAndAwaitReboundDeath(parent)
         }
     }
