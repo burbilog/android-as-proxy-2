@@ -88,6 +88,15 @@ else
   echo "QUALIFICATION_DIRECT_EXPLICIT status=failed"
   rc=1
 fi
+# Compare dispatch on the existing SSH reader, without per-open threads.
+# This still uses the diagnostic compliant rejection packet.
+if timeout 180s java -cp "$cp" net.isaeff.aap2.experiment.DirectChannelComparison \
+    "$user" 21122 21124 "$tmp" inline; then
+  echo "QUALIFICATION_INLINE_OPENER status=passed"
+else
+  echo "QUALIFICATION_INLINE_OPENER status=failed"
+  rc=1
+fi
 # Separate process: use only stock channel confirmation and physical
 # socket ownership; no custom rejection packet is involved.
 if timeout 180s java -cp "$cp" net.isaeff.aap2.experiment.TransportAbortComparison \
