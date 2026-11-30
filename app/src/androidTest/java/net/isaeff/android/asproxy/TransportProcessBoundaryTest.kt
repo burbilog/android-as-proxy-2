@@ -1,5 +1,6 @@
 package net.isaeff.android.asproxy
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
@@ -14,6 +15,7 @@ import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import android.os.SystemClock
+import android.content.pm.PackageManager
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -158,6 +160,15 @@ class TransportProcessBoundaryTest {
 
     @Test
     fun childIsSeparateSameUidProcessAndCanReadExistingKeystoreIdentity() {
+        val serviceInfo = context.packageManager.getServiceInfo(
+            ComponentName(context, TransportExecutorService::class.java), 0
+        )
+        assertEquals(context.packageName + ":transport", serviceInfo.processName)
+        assertTrue("Transport service must be Direct-Boot-aware", serviceInfo.directBootAware)
+        assertTrue("Transport service must not be exported", !serviceInfo.exported)
+        assertEquals("Transport child must not be a foreground service", 0,
+            serviceInfo.foregroundServiceType)
+
         val expectedKey = runCatching {
             AndroidKeystoreIdentity.getExisting(context).getPublicKeyBlob()
         }.getOrNull()
