@@ -44,12 +44,14 @@ internal object TransportIpc {
     const val KEY_PUBLIC_KEY_SHA256 = "public_key_sha256"
     const val KEY_ERROR_CODE = "error_code"
     const val KEY_DURATION_MS = "duration_ms"
+    const val KEY_PARENT_TOKEN = "parent_token"
 
     const val RESULT_OK = "OK"
     const val RESULT_KEYSTORE_UNAVAILABLE = "KEYSTORE_UNAVAILABLE"
     const val ERROR_BAD_VERSION = "BAD_VERSION"
     const val ERROR_BAD_GENERATION = "BAD_GENERATION"
     const val ERROR_BUSY = "BUSY"
+    const val ERROR_BAD_PARENT_TOKEN = "BAD_PARENT_TOKEN"
 }
 
 /**
@@ -185,10 +187,16 @@ class TransportExecutorService : Service() {
             requestSelfTermination("PARENT_CALLBACK_MISSING", null, TransportIpc.STOP_ACCEPTED)
             return
         }
+        // Event delivery and parent lifetime are separate Binder capabilities.
+        // The callback may be replaced independently; only this token owns us.
+        val token = data.getBinder(TransportIpc.KEY_PARENT_TOKEN)
+        if (token == null) {
+            send(callback, TransportIpc.ERROR) {
+                putString(TransportIpc.KEY_ERROR_CODE, TransportIpc.ERROR_BAD_PARENT_TOKEN)
+            }
+            return
+        }
 
-        // The callback Messenger is also the parent-death token. Its Binder
-        // is hosted by the parent process and dies with that process.
-        val token = callback.binder
         val accepted = synchronized(lifecycleLock) {
             if (retirementRequested.get() || generationId != null || parentToken != null) {
                 false
