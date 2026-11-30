@@ -515,19 +515,9 @@ internal class TransportProcessSupervisor(
                     if (input == null) continue
                     when (input) {
                         is AttemptInput.Stop -> {
-                            if (!stopSent) {
-                                stopSent = true
-                                if (!waitingForDeath) {
-                                    waitingForDeath = true
-                                    deathStartedMs = SystemClock.elapsedRealtime()
-                                }
-                                if (childMessenger != null) {
-                                    sendToChild(TransportIpc.STOP) {
-                                        putString(TransportIpc.KEY_REASON, input.reason.name)
-                                    }
-                                }
-                                unbindOnce()
-                            }
+                            // requestStop() has already published the atomic reason.
+                            // The next loop iteration sends STOP only after ATTACH_PARENT
+                            // has completed; never unbind an unobserved child.
                         }
                         is AttemptInput.Event -> when (val event = input.event) {
                             is ChildEvent.Connected -> {
