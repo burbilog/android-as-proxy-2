@@ -21,6 +21,10 @@ concurrency:
 
 jobs:
   a1-real:
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: ['30', '34']
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -60,12 +64,12 @@ jobs:
             sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Real Android 11 Keystore / PIN / SFTP / SSH -R / SOCKS5 / HTTP / revoke
+      - name: Real Android ${{ matrix.api-level }} Keystore / PIN / SFTP / SSH -R / SOCKS5 / HTTP / revoke
         uses: reactivecircus/android-emulator-runner@v2
         env:
           AAP2_A1_DISPOSABLE: YES
         with:
-          api-level: 30
+          api-level: ${{ matrix.api-level }}
           target: google_apis
           arch: x86_64
           profile: pixel_2
