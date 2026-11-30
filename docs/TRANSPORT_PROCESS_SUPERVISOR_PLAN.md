@@ -22,6 +22,10 @@ The rationale is operational, not a claim that JSch is intrinsically more reliab
 
 The process boundary does **not** make JSch bugs impossible, and it is not a security sandbox. It contains process-local failure and enables recovery; correct socket ownership, bounded work, structured diagnostics and end-to-end tests remain required.
 
+### Relationship to the RC3 plan
+
+This is a separate transport-architecture follow-up, not an implicit expansion of the RC3 release scope. The existing RC3 plan remains authoritative for RC3 acceptance and its default prohibition on process termination. This document explicitly chooses child self-termination and a parent process watchdog **only for this follow-up**. Do not cherry-pick a partial process-supervisor implementation into an RC3 candidate or claim RC3 includes these changes. The shared RC3 technical invariants that remain applicable—strict host-key pinning, SOCKS ownership and limits, bounded DNS, half-close correctness, Direct Boot, diagnostics, and real OpenSSH acceptance—must still be preserved inside the new architecture. The target release and any reconciliation with the RC3 plan must be decided explicitly before release preparation.
+
 Reopen the SSH-library decision only if evidence shows one of the following:
 1. A required SSH protocol behavior fails on a fresh executor process and cannot be fixed by configuration or a small, reviewable JSch patch.
 2. A security issue in the pinned JSch version requires a dependency change.
