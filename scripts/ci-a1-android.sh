@@ -787,7 +787,7 @@ done
 echo 'A1 PASS: explicit Disconnect suppresses update auto-restart; explicit Connect resumes'
 # Keep the instrumentation test waiting on its release marker while exercising
 # Doze. Finishing am instrument first can terminate the app process and FGS.
-# Force real Android deep Doze and App Standby after all instrumentation has exited.
+# Force real Android deep Doze and App Standby while instrumentation is held alive.
 # Recovery must happen without launching an Activity or sending a Connect command.
 restore_device_idle
 doze_fail() {
