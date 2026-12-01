@@ -549,6 +549,14 @@ print(int(json.loads(sys.argv[1])["process_attempts"]))
 PY
 }
 
+network_generation() {
+  python3 - "$1" <<'PY'
+import json, sys
+value = json.loads(sys.argv[1]).get("generation_id")
+print("" if value is None else int(value))
+PY
+}
+
 network_retry_delay() {
   python3 - "$1" <<'PY'
 import json, sys
@@ -638,8 +646,7 @@ wait_network_retired() {
     snapshot=$(network_snapshot) || return 1
     reason=$(network_retirement_reason "$snapshot")
     generation=$(network_retirement_generation "$snapshot")
-    if [ "$reason" = NETWORK ] && [ -n "$generation" ] &&
-       [ "$generation" != "$previous_generation" ]; then
+    if [ "$reason" = NETWORK ] && [ "$generation" = "$previous_generation" ]; then
       network_sample "$label" >/dev/null || return 1
       return 0
     fi
@@ -668,6 +675,78 @@ wait_payload_after_network() {
   echo "A1 network payload recovery timed out label=$label" >&2
   return 1
 }
+
+run_airplane_outage() {
+  local duration="$1" label="$2" baseline_kind="$3"
+  local before before_attempts before_generation snapshot kind airplane
+  local deadline remaining chunk elapsed attempts_end attempts_delta
+  before=$(network_sample "${label}_before") || return 1
+  before_attempts=$(network_attempts "$before")
+  before_generation=$(network_generation "$before")
+  [ -n "$before_generation" ] || {
+    echo "A1 no live transport generation before $label" >&2
+    return 1
+  }
+
+  if ! adb shell cmd connectivity airplane-mode enable >/dev/null; then
+    echo "A1 could not enable airplane mode for $label" >&2
+    return 1
+  fi
+  deadline=$((SECONDS + 60))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    snapshot=$(network_snapshot) || return 1
+    kind=$(network_kind "$snapshot")
+    airplane=$(network_airplane_mode "$snapshot")
+    if [ "$kind" = none ] && [ "$airplane" = true ]; then break; fi
+    sleep 1
+  done
+  if [ "$kind" != none ] || [ "$airplane" != true ]; then
+    echo "A1 airplane mode did not remove the active network for $label: kind=$kind airplane=$airplane snapshot=$snapshot" >&2
+    return 1
+  fi
+  network_sample "${label}_network_lost" >/dev/null || return 1
+  wait_network_retired "$before_generation" 60 "${label}_child_retired" || return 1
+  if payload_ok; then
+    echo "A1 SOCKS5 payload remained available during airplane-mode outage $label" >&2
+    return 1
+  fi
+
+  remaining="$duration"
+  elapsed=0
+  while [ "$remaining" -gt 0 ]; do
+    chunk=60
+    [ "$remaining" -lt "$chunk" ] && chunk="$remaining"
+    sleep "$chunk"
+    elapsed=$((elapsed + chunk))
+    remaining=$((remaining - chunk))
+    snapshot=$(network_snapshot) || return 1
+    kind=$(network_kind "$snapshot")
+    airplane=$(network_airplane_mode "$snapshot")
+    if [ "$kind" != none ] || [ "$airplane" != true ]; then
+      echo "A1 network returned during airplane outage $label at ${elapsed}s: kind=$kind airplane=$airplane" >&2
+      return 1
+    fi
+    network_sample "${label}_outage_${elapsed}s" >/dev/null || return 1
+    assert_parent_unchanged || return 1
+  done
+
+  snapshot=$(network_sample "${label}_outage_end") || return 1
+  attempts_end=$(network_attempts "$snapshot")
+  attempts_delta=$((attempts_end - before_attempts))
+  if [ "$duration" -ge 1800 ] && [ "$attempts_delta" -gt 25 ]; then
+    echo "A1 retry loop was not bounded during 30-minute outage: attempts=$attempts_delta" >&2
+    return 1
+  fi
+
+  if ! adb shell cmd connectivity airplane-mode disable >/dev/null; then
+    echo "A1 could not disable airplane mode after $label" >&2
+    return 1
+  fi
+  wait_network_kind "$baseline_kind" 120 "${label}_network_restored" || return 1
+  wait_payload_after_network "${label}_payload_restored" "$attempts_end" 120 || return 1
+  echo "A1 PASS: airplane outage label=$label duration=${duration}s child_attempts_during_outage=$attempts_delta"
+}
+
 
 capture_thread_inventory() {
   local cycle="$1" role="$2" pid="$3" raw tid name captured=0
