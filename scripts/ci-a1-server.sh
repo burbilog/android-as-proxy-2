@@ -45,6 +45,8 @@ Port 22224
 ListenAddress 127.0.0.1
 HostKey /etc/ssh/ssh_host_ecdsa_key
 UsePAM yes
+# Disposable runner only: trace ClientAlive probes and disconnect decisions.
+LogLevel DEBUG3
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
