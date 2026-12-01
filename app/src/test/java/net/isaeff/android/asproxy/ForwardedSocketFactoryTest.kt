@@ -44,6 +44,36 @@ class ForwardedSocketFactoryTest {
         assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
     }
 
+    @Test fun socksAdmissionRejectionClosesTheMatchingForwardedSocket() {
+        val proxy = Socks5ProxyServer(port = 0, maxConnections = 1)
+        proxy.start()
+        val factory = ForwardedSocketFactory(proxy.boundPort)
+        proxy.onClientClosed = factory::closePeerPort
+        val first = factory.createSocket("127.0.0.1", proxy.boundPort)
+        first.soTimeout = 5_000
+        val secondClosed = CountDownLatch(1)
+
+        try {
+            first.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
+            first.getOutputStream().flush()
+            assertEquals(0x05, first.getInputStream().read())
+            assertEquals(0x00, first.getInputStream().read())
+
+            val second = factory.createSocket("127.0.0.1", proxy.boundPort)
+            (second as CloseAwareSocket).setCloseListener(Runnable { secondClosed.countDown() })
+            assertTrue("Capacity rejection must retire only the rejected channel",
+                secondClosed.await(5, TimeUnit.SECONDS))
+            assertTrue(second.isClosed)
+            assertFalse(first.isClosed)
+            assertEquals(1, factory.snapshot().sockets)
+        } finally {
+            proxy.close()
+            factory.seal()
+        }
+        assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
+        assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
+    }
+
     @Test fun peerConnectionCloseClosesOnlyItsTrackedJschSocketAndNotifiesOwner() {
         ServerSocket(0, 16, loopback).use { listener ->
             val accepted = AtomicReference<Socket?>()
