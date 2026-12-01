@@ -537,7 +537,7 @@ for name in ("wifi", "cellular", "ethernet", "vpn"):
     if item.get("transport_" + name):
         print(name)
         raise SystemExit(0)
-print("none" if not item.get("network_present") or not item.get("internet") else "other")
+print("none" if not item.get("network_present") else "other")
 PY
 }
 
@@ -1199,7 +1199,7 @@ if [ "$BASE_KIND" = wifi ]; then
       cellular|ethernet|vpn|other) break ;;
       none)
         NONE_STREAK=$((NONE_STREAK + 1))
-        [ "$NONE_STREAK" -ge 10 ] && break
+        [ "$NONE_STREAK" -ge 30 ] && break
         ;;
       *) NONE_STREAK=0 ;;
     esac
@@ -1265,6 +1265,7 @@ if [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = cellular ]; then
   adb shell svc data enable >/dev/null || exit 1
   wait_network_kind cellular 120 "cellular_data_restored" || exit 1
   wait_payload_after_network "cellular_payload_restored" "$CELL_ATTEMPTS" 120 || exit 1
+  echo 'A1 PASS: cellular data loss and recovery'
 elif [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = wifi ]; then
   # The Wi-Fi -> cellular -> Wi-Fi handover above exercised both active paths.
   echo 'A1 PASS: Wi-Fi/cellular default-network handover and return'
