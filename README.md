@@ -159,6 +159,8 @@ then use the AAP2 reverse SSH tunnel from that VM to an Android phone in the
 **desired Internet exit country**. The VM is a relay, **not** the Internet
 exit: websites see the phone's network IP.
 
+![AAP2 architecture: user, transit VM and Android Internet exit](docs/images/aap2-architecture.svg)
+
 ```text
 Person / browser (restrictive network)
   |  SOCKS5 at 127.0.0.1:11010
