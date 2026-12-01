@@ -15,6 +15,34 @@ import java.util.concurrent.atomic.AtomicReference
 class ForwardedSocketFactoryTest {
     private val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
 
+    @Test fun socksRegistryFinalizationClosesItsMatchingForwardedSocket() {
+        val proxy = Socks5ProxyServer(port = 0)
+        proxy.start()
+        val factory = ForwardedSocketFactory(proxy.boundPort)
+        proxy.onClientClosed = factory::closePeerPort
+        val socket = factory.createSocket("127.0.0.1", proxy.boundPort)
+        socket.soTimeout = 5_000
+        val closeNotified = CountDownLatch(1)
+        (socket as CloseAwareSocket).setCloseListener(Runnable { closeNotified.countDown() })
+
+        try {
+            socket.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
+            socket.getOutputStream().flush()
+            assertEquals(0x05, socket.getInputStream().read())
+            assertEquals(0x00, socket.getInputStream().read())
+
+            proxy.close()
+            assertTrue("SOCKS owner close must wake the JSch channel",
+                closeNotified.await(5, TimeUnit.SECONDS))
+            assertTrue(socket.isClosed)
+            assertEquals(0, factory.snapshot().sockets)
+        } finally {
+            proxy.close()
+            factory.seal()
+        }
+        assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
+    }
+
     @Test fun peerConnectionCloseClosesOnlyItsTrackedJschSocketAndNotifiesOwner() {
         ServerSocket(0, 16, loopback).use { listener ->
             val accepted = AtomicReference<Socket?>()
