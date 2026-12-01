@@ -48,53 +48,75 @@ class Target(socketserver.BaseRequestHandler):
     def handle(self):
         sock = self.request
         sock.settimeout(20)
+        peer_port = self.client_address[1]
+        event("target_accepted", peer_port=peer_port)
         while True:
             op = None
+            mode_name = None
+            stage = "request_first_byte"
             try:
                 first = sock.recv(1)
                 if not first:
+                    event("target_eof", op=op, mode=mode_name, stage=stage,
+                          peer_port=peer_port)
                     return
+                stage = "request_header"
                 mode, op, size = HEADER.unpack(first + exact(sock, HEADER.size - 1))
+                mode_name = mode.decode("ascii", errors="replace")
+                stage = "request_validation"
                 if size > MAX_PAYLOAD or mode not in (b"E", b"U", b"D", b"H", b"F"):
                     raise ValueError("invalid synthetic request")
                 expected = payload(op, size)
                 if mode == b"F":
                     # Target closes its sending direction first. It must
                     # still receive useful bytes AFTER the client's EOF.
+                    stage = "target_first_fin"
                     sock.sendall(b"READY")
                     sock.shutdown(socket.SHUT_WR)
+                    stage = "target_first_receive"
                     data = exact(sock, size)
                     if data != expected:
                         raise ValueError("target-first payload mismatch")
                     event("target_verified", op=op, mode="target_first")
                     return
                 if mode == b"D":
+                    stage = "download_send"
                     sock.sendall(expected)
                     continue
                 if mode == b"U":
                     half = size // 2
+                    stage = "upload_prefix_receive"
                     if exact(sock, half) != expected[:half]:
                         raise ValueError("partial upload integrity mismatch")
+                    stage = "upload_ack_send"
                     sock.sendall(b"ACK")
                     event("target_upload_started", op=op, bytes=half)
+                    stage = "upload_remainder_receive"
                     exact(sock, size - half)
                     raise ValueError("upload reset fixture unexpectedly completed")
+                stage = "echo_receive"
                 data = exact(sock, size)
                 if data != expected:
                     raise ValueError("upload payload mismatch")
                 if mode == b"H":
                     # Request EOF must propagate to the destination without
                     # preventing it from returning a later response.
+                    stage = "client_first_eof"
                     if sock.recv(1) != b"":
                         raise ValueError("expected request EOF")
+                    stage = "client_first_send"
                     sock.sendall(expected)
                     sock.shutdown(socket.SHUT_WR)
                     event("target_verified", op=op, mode="client_first")
                     return
+                stage = "echo_send"
                 sock.sendall(expected)
             except (OSError, EOFError, ValueError) as exc:
-                event("target_closed", op=op, reason=type(exc).__name__)
+                event("target_closed", op=op, mode=mode_name, stage=stage,
+                      peer_port=peer_port, error_type=type(exc).__name__)
                 return
+
+
 
 
 class LabTarget(socketserver.ThreadingTCPServer):
@@ -124,15 +146,23 @@ class LabTarget(socketserver.ThreadingTCPServer):
             self.slots.release()
 
 
-def greet(sock):
+def greet(sock, on_stage=None):
+    if on_stage:
+        on_stage("socks_greeting_send")
     sock.sendall(b"\x05\x01\x00")
+    if on_stage:
+        on_stage("socks_greeting_reply")
     if exact(sock, 2) != b"\x05\x00":
         raise ValueError("invalid SOCKS greeting")
 
 
-def connect_target(sock, args):
+def connect_target(sock, args, on_stage=None):
     address = ipaddress.IPv4Address(args.target)
+    if on_stage:
+        on_stage("socks_connect_send")
     sock.sendall(b"\x05\x01\x00\x01" + address.packed + struct.pack("!H", args.target_port))
+    if on_stage:
+        on_stage("socks_connect_reply")
     version, reply, reserved, atyp = exact(sock, 4)
     if version != 5 or reply != 0 or reserved != 0:
         raise ValueError("SOCKS CONNECT rejected: {}".format(reply))
@@ -147,6 +177,8 @@ def connect_target(sock, args):
     exact(sock, 2)
 
 
+
+
 def open_proxy(args):
     sock = socket.create_connection(("127.0.0.1", args.port), timeout=args.timeout)
     sock.settimeout(args.timeout)
@@ -158,51 +190,79 @@ def abort(sock):
     sock.close()
 
 
-def echo(sock, op, size):
+def echo(sock, op, size, on_stage=None):
     data = payload(op, size)
+    if on_stage:
+        on_stage("echo_send")
     sock.sendall(HEADER.pack(b"E", op, size) + data)
+    if on_stage:
+        on_stage("echo_receive")
     if exact(sock, size) != data:
         raise ValueError("echo integrity mismatch")
 
 
+
+
 def operation(args, op, mode, size, pause):
     event("operation_start", op=op, mode=mode, size=size, pause_ms=int(pause * 1000))
+    stage = "proxy_connect"
+
+    def mark_stage(value):
+        nonlocal stage
+        stage = value
+
     try:
         with open_proxy(args) as sock:
             if mode == "incomplete":
+                mark_stage("incomplete_handshake_send")
                 sock.sendall(b"\x05")
+                mark_stage("incomplete_handshake_wait")
                 time.sleep(pause)
             elif mode == "invalid":
+                mark_stage("invalid_method_send")
                 sock.sendall(b"\x05\x01\x02")
+                mark_stage("invalid_method_reply")
                 if exact(sock, 2) != b"\x05\xff":
                     raise ValueError("invalid method unexpectedly accepted")
             else:
-                greet(sock)
+                greet(sock, mark_stage)
                 if mode == "greeting":
+                    mark_stage("greeting_hold")
                     time.sleep(pause)
                 elif mode == "greeting_rst":
+                    mark_stage("greeting_abort")
                     abort(sock)
                 else:
-                    connect_target(sock, args)
+                    connect_target(sock, args, mark_stage)
                     if mode == "upload_rst":
+                        mark_stage("upload_rst_send")
                         sock.sendall(HEADER.pack(b"U", op, size) + payload(op, size // 2))
+                        mark_stage("upload_rst_ack")
                         if exact(sock, 3) != b"ACK":
                             raise ValueError("partial upload not acknowledged")
+                        mark_stage("upload_rst_abort")
                         abort(sock)
                     elif mode == "download_rst":
+                        mark_stage("download_rst_send")
                         sock.sendall(HEADER.pack(b"D", op, size))
+                        mark_stage("download_rst_receive")
                         exact(sock, 1)
+                        mark_stage("download_rst_abort")
                         abort(sock)
                     else:
-                        echo(sock, op, size)
+                        echo(sock, op, size, mark_stage)
                         if mode == "idle":
+                            mark_stage("idle_hold")
                             time.sleep(pause)
-                            echo(sock, op, size)
-        event("operation_end", op=op, mode=mode, ok=True)
+                            echo(sock, op, size, mark_stage)
+        event("operation_end", op=op, mode=mode, ok=True, stage="complete")
         return True
     except (OSError, EOFError, ValueError) as exc:
-        event("operation_end", op=op, mode=mode, ok=False, reason=str(exc))
+        event("operation_end", op=op, mode=mode, ok=False, stage=stage,
+              error_type=type(exc).__name__, reason=str(exc))
         return False
+
+
 
 
 def capacity(args, relay, label):
