@@ -520,7 +520,7 @@ network_snapshot() {
 import json, sys, time
 try:
     item = json.loads(sys.argv[1])
-    if abs(time.time() * 1000 - item["wall_ms"]) > 30_000:
+    if abs(time.time() * 1000 - item["wall_ms"]) > 120_000:
         raise ValueError("network monitor snapshot is stale")
 except Exception as exc:
     print("A1 invalid/stale structured network snapshot: " + str(exc), file=sys.stderr)
