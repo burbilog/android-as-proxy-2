@@ -43,6 +43,10 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Let completion events from near-simultaneous workflows reach GitHub
+          # before taking the repository-wide snapshot.
+          sleep 10
+
           # Include queued and waiting runs, not only runners currently executing.
           # Exclude this notification run itself; other notifier runs remain visible.
           for status in queued in_progress waiting requested pending; do
