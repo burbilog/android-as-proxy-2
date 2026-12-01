@@ -157,6 +157,12 @@ restore_network_state() {
 }
 
 cleanup() {
+  # Save the continuous monitor before restoring radios or releasing the
+  # instrumentation. On failure the emulator is about to be destroyed.
+  if [ "${NETWORK_READY:-0}" = 1 ] && [ ! -s "$NETWORK_MONITOR_FILE" ]; then
+    timeout 10 adb shell -T "run-as $PKG cat files/a1-ci-network-snapshots.jsonl" \
+      > "$NETWORK_MONITOR_FILE" 2>/dev/null || true
+  fi
   restore_network_state || true
   restore_device_idle || true
   clear_blackhole || true
@@ -579,7 +585,7 @@ PY
 }
 
 network_sample() {
-  local label="$1" snapshot parent child parent_metrics child_metrics
+  local label="$1" snapshot parent child parent_metrics child_metrics listener ssh_tcp
   snapshot=$(network_snapshot) || return 1
   parent=$(process_pid "$PKG") || return 1
   single_pid "$parent" || {
@@ -601,7 +607,12 @@ network_sample() {
   else
     child_metrics=absent
   fi
-  python3 - "$snapshot" "$label" "$parent" "$parent_metrics" "$child" "$child_metrics" >> "$NETWORK_FILE" <<'PY'
+  # Read-only socket inventory on the disposable OpenSSH host. Record the
+  # owner of the reverse listener and server-side TCP timers independently
+  # of the Android PID; an exited child does not prove its peer has exited.
+  listener=$(sudo ss -H -ltnp "sport = :$PORT") || return 1
+  ssh_tcp=$(sudo ss -H -tnopi "sport = :22224") || return 1
+  python3 - "$snapshot" "$label" "$parent" "$parent_metrics" "$child" "$child_metrics" "$listener" "$ssh_tcp" >> "$NETWORK_FILE" <<'PY'
 import json, sys
 item = json.loads(sys.argv[1])
 item["host_label"] = sys.argv[2]
@@ -609,6 +620,8 @@ item["parent_pid"] = int(sys.argv[3])
 item["parent_rss_threads_fds"] = sys.argv[4]
 item["child_pid"] = int(sys.argv[5]) if sys.argv[5] else None
 item["child_rss_threads_fds"] = sys.argv[6]
+item["server_reverse_listener"] = sys.argv[7]
+item["server_ssh_tcp"] = sys.argv[8]
 print(json.dumps(item, sort_keys=True, separators=(",", ":")))
 PY
   printf '%s' "$snapshot"
@@ -674,6 +687,12 @@ wait_payload_after_network() {
   snapshot=$(network_snapshot 2>/dev/null || printf '{}')
   network_sample "${label}_timeout" >/dev/null 2>&1 || true
   echo "A1 network payload recovery timed out label=$label attempts_before=$before_attempts snapshot=$snapshot" >&2
+  sudo ss -H -ltnp "sport = :$PORT" >&2 || true
+  sudo ss -H -tnopi "sport = :22224" >&2 || true
+  # Only fixed, non-credential OpenSSH failure messages from the disposable
+  # fixture; these logs supplement evidence and are never a test oracle.
+  sudo journalctl -u ssh --since '5 minutes ago' --no-pager -o cat |
+    grep -Ei 'address already in use|cannot listen to port|remote port forwarding failed|timeout, client not responding' >&2 || true
   fault_evidence >&2 || true
   return 1
 }
@@ -1180,6 +1199,15 @@ case "$BASE_KIND" in
     exit 1
     ;;
 esac
+# Confirm the effective keepalive policy for this exact fixture account.
+PROXY_USER=$(sudo python3 - "$ID" <<'PY'
+import json, sys
+from pathlib import Path
+print(json.loads((Path('/var/lib/aap2/state') / sys.argv[1] / 'metadata.json').read_text())['users']['aap2-proxy']['name'])
+PY
+)
+sudo /usr/sbin/sshd -T -C "user=$PROXY_USER,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22224" |
+  grep -E '^(clientaliveinterval|clientalivecountmax|tcpkeepalive) '
 network_sample "baseline" >/dev/null || exit 1
 payload_ok || {
   echo 'A1 baseline SOCKS5 payload failed before network transitions' >&2
