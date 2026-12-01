@@ -44,6 +44,33 @@ class ForwardedSocketFactoryTest {
         assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
     }
 
+    @Test fun unsupportedSocksMethodReplyDrainsBeforeForwardedSocketRetirement() {
+        val proxy = Socks5ProxyServer(port = 0)
+        proxy.start()
+        val factory = ForwardedSocketFactory(proxy.boundPort)
+        proxy.onClientClosed = factory::closePeerPort
+        val socket = factory.createSocket("127.0.0.1", proxy.boundPort)
+        socket.soTimeout = 5_000
+
+        try {
+            socket.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x02))
+            socket.getOutputStream().flush()
+            assertEquals(0x05, socket.getInputStream().read())
+            assertEquals(0xff, socket.getInputStream().read())
+            // The accepted SOCKS socket has now closed gracefully. The
+            // response must be readable before the JSch side is retired.
+            assertEquals(-1, socket.getInputStream().read())
+            assertFalse("A graceful negotiation close must not abort the owner socket",
+                socket.isClosed)
+        } finally {
+            socket.close()
+            proxy.close()
+            factory.close()
+        }
+        assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
+        assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
+    }
+
     @Test fun socksAdmissionRejectionClosesTheMatchingForwardedSocket() {
         val proxy = Socks5ProxyServer(port = 0, maxConnections = 1)
         proxy.start()
