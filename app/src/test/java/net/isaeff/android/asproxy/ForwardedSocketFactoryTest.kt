@@ -99,6 +99,11 @@ class ForwardedSocketFactoryTest {
                 assertTrue("Half-close timeout did not retire the paired JSch socket",
                     closeNotified.await(5, TimeUnit.SECONDS))
                 assertTrue(socket.isClosed)
+                val terminationDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (proxy.terminationCount(Socks5ProxyServer.CloseReason.HALF_CLOSE_TIMEOUT) == 0L &&
+                    System.nanoTime() - terminationDeadline < 0L) {
+                    Thread.sleep(10)
+                }
                 assertEquals(1L, proxy.terminationCount(Socks5ProxyServer.CloseReason.HALF_CLOSE_TIMEOUT))
             } finally {
                 proxy.close()
