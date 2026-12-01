@@ -504,8 +504,8 @@ await_replacement_payload() {
 
 read_process_metrics() {
   local pid="$1" output
-  output=$(timeout 5 adb shell -T "p=/proc/$pid; test -r \"\$p/status\" || exit 1; rss=\$(awk '\$1 == \"VmRSS:\" {print \$2}' \"\$p/status\"); threads=\$(awk '\$1 == \"Threads:\" {print \$2}' \"\$p/status\"); fds=\$(ls \"\$p/fd\" 2>/dev/null | wc -l); printf '%s,%s,%s\\n' \"\$rss\" \"\$threads\" \"\$fds\"") || return 1
-  output=$(tr -d '\\r ' <<<"$output")
+  output=$(timeout 5 adb shell -T "p=/proc/$pid; test -r \"\$p/status\" || exit 1; rss=\$(awk '\$1 == \"VmRSS:\" {print \$2}' \"\$p/status\"); threads=\$(awk '\$1 == \"Threads:\" {print \$2}' \"\$p/status\"); fds=\$(ls \"\$p/fd\" 2>/dev/null | wc -l); printf '%s,%s,%s\n' \"\$rss\" \"\$threads\" \"\$fds\"") || return 1
+  output=$(tr -d '\r ' <<<"$output")
   [[ "$output" =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] || {
     echo "A1 invalid /proc metrics for PID $pid: $output" >&2
     return 1
@@ -516,7 +516,7 @@ read_process_metrics() {
 network_snapshot() {
   local output
   output=$(timeout 5 adb shell -T "run-as $PKG cat files/a1-ci-network-snapshot-current.json" |
-    tr -d '\\r') || return 1
+    tr -d '\r') || return 1
   python3 - "$output" <<'PY' >/dev/null || return 1
 import json, sys, time
 try:
