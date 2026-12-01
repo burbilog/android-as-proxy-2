@@ -695,7 +695,7 @@ wait_payload_after_network() {
   # Disposable OpenSSH DEBUG3 output shows whether ClientAlive probes were
   # sent, answered, and timed out. It is diagnostic only, never a state oracle.
   sudo journalctl -u ssh --since '5 minutes ago' --no-pager -o cat |
-    grep -Ei 'client_alive|client alive|keepalive|timeout|disconnect|forward|listener|connection' |
+    grep -Ei 'ClientAlive|clientalive|client_alive|keepalive|Timeout, client not responding|Connection closed|Connection reset|remote port forwarding|port forwarding failed|Address already in use|cannot listen|bind failed|packet: type (80|81|82)|Got [0-9]+/[0-9]+ for keepalive' |
     tail -n 100 >&2 || true
   fault_evidence >&2 || true
 
@@ -705,7 +705,7 @@ wait_payload_after_network() {
   # handover test green. It tells us whether freeing the stale server owner
   # lets the Android supervisor's next ordinary retry recover by itself.
   local restart_output restart_deadline restart_attempts
-  restart_output=$(sudo "$SERVER/aap2ctl" restart "$ID" --confirm --json 2>&1) || {
+  restart_output=$(sudo /usr/local/sbin/aap2ctl restart "$ID" --confirm --json 2>&1) || {
     echo "A1 DIAGNOSTIC: aap2ctl restart refused/failed: $restart_output" >&2
     return 1
   }
