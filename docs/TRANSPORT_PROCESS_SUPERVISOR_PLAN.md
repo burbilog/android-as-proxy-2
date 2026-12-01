@@ -651,12 +651,46 @@ The new per-cycle thread/memory inventory is from [A1 run 46609245583](https://g
 
 In the new run, `smaps_rollup` parent RSS changed by +964 KiB on API 30 and −612 KiB on API 34 between the two snapshots; `/proc/status` VmRSS changed by +704 KiB and −52 KiB respectively. These endpoint readings do not corroborate the much larger pre-snapshot CSV end values. This is why the corrected harness takes `dumpsys meminfo` before the baseline and after the final sample, not in the middle of the series.
 
+### 9.1.1 Corrected 100-cycle follow-up — run #411
+
+The corrected A1 run [46636211921](https://github.com/burbilog/android-as-proxy-2/actions/runs/46636211921), commit `865ba959a11044dea03294c2a3f0f679968da986`, completed successfully on Android API 30 and API 34. This run used the corrected observer ordering: `dumpsys meminfo` before the cycle-0 baseline and after the final cycle; only `/proc/<pid>/status` and `smaps_rollup` were sampled during the time series. The earlier run [46611339101](https://github.com/burbilog/android-as-proxy-2/actions/runs/46611339101) remains diagnostic only and is not used for this acceptance result.
+
+| Measurement | API 30 | API 34 |
+| --- | ---: | ---: |
+| SIGKILL/replacement cycles | 100/100 | 100/100 |
+| Recovery after each SIGKILL | 13 s | 14 s |
+| Parent VmRSS, cycle 0 → 100 | 128,820 → 131,772 KiB | 115,364 → 117,852 KiB |
+| Parent VmRSS high-water (per-cycle CSV) | 132,784 KiB | 120,024 KiB |
+| Parent VmRSS OLS slope, cycles 0–100 | +26.5 KiB/cycle | +29.8 KiB/cycle |
+| Parent VmRSS slope, cycles 51–100 | +12.8 KiB/cycle | +11.7 KiB/cycle |
+| Parent RSS mean delta, windows 61–80 → 81–100 | +149 KiB | +220 KiB |
+| Parent threads, baseline → end / maximum | 23 → 23 / 24 | 23 → 24 / 24 |
+| Parent FDs, baseline → end / maximum | 56 → 56 / 56 | 78 → 78 / 78 |
+| Child threads, baseline → end / maximum | 35 → 31 / 35 | 34 → 30 / 34 |
+| Child FDs, baseline → end / maximum | 53 → 53 / 53 | 74 → 75 / 75 |
+
+**RSS plateau gate: PASS on both APIs.** The explicit acceptance limits are a last-half parent VmRSS slope no greater than 16 KiB/cycle and a last-20-cycle mean no more than 512 KiB above the preceding 20-cycle mean. Both runs passed both limits. The full-run OLS slopes remain higher because the early warm-up portion is included; the last-half and fixed-window checks are the relevant plateau criteria.
+
+**Parent thread identity findings:**
+- The Linux comm name `AAP2-transport-` is the truncated `AAP2-transport-parent-ipc` HandlerThread created once per child attempt by `TransportProcessSupervisor`. Its TID changes on each cycle and is absent from the next cycle's inventory. The supervisor calls `callbackThread.quitSafely()` in the attempt's `finally` block. This thread is transient and is not accumulating.
+- `DefaultDispatch` entries are Kotlin coroutine dispatcher workers. Their TIDs are retired and replaced over the run; the pool does not grow monotonically.
+- Binder entries (`Binder:<pid>_<n>` / `binder:<pid>_<n>`) are Android Binder-pool workers. API 30 added one persistent Binder worker from cycle 2, while its total parent thread count returned to baseline by cycle 100 as dispatcher workers exited. API 34 added Binder workers at cycles 3 and 67; one earlier `DefaultDispatch` worker exited, leaving a net increase of one thread at cycle 100. This is consistent with bounded framework Binder-pool growth, not one leaked AAP2 callback thread per generation. The total count stayed within 23–24 on both APIs.
+- Parent FD counts were constant throughout both runs. Child FD counts were constant on API 30 and increased by one on API 34, with no per-cycle accumulation.
+
+**Residual memory observation — not a confirmed leak:** `smaps_rollup` parent PSS changed from 44,597 to 47,909 KiB on API 30 (+3,312 KiB), and from 43,047 to 49,513 KiB on API 34 (+6,466 KiB). On API 34, `Private_Clean` rose from 356 KiB at cycle 0 to about 6.8 MiB by cycle 25 and then stayed approximately flat; PSS fluctuated rather than increasing monotonically over cycles 50–100. The defined VmRSS plateau gate passes, but the precise mapping-level cause of the higher endpoint PSS is not established. Keep this measurement in the 24-hour soak rather than claiming that all memory-accounting deltas are explained.
+
+Both APIs also passed the post-churn TCP blackhole recovery, restored all 64 SOCKS greeting/relay slots after mixed traffic, both real half-close directions, in-place update, explicit Disconnect/Connect behavior, pre-unlock Direct Boot/Keystore, and server revoke. The original child retired during blackhole in 46 seconds; after connectivity was restored, the new payload path recovered in about 12 seconds.
+
+Per-API raw evidence:
+- [API 30 metrics and thread/memory inventory](https://github.com/burbilog/android-as-proxy-2/actions/runs/46636211921/artifacts/15483923984)
+- [API 34 metrics and thread/memory inventory](https://github.com/burbilog/android-as-proxy-2/actions/runs/46636211921/artifacts/15485122803)
+
 ### 9.2 Approved remaining work — execute in this order
 
 | Step | Work | Status |
 | --- | --- | --- |
 | 0 | Record the actual 3346268 CI evidence and correct the RSS/API attribution in this plan | PASS — this update |
-| 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | IN PROGRESS — harness validated at 25 cycles; 100-cycle run 46611339101 active; corrected memory-snapshot ordering is being applied before acceptance |
+| 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | PASS — corrected 100-cycle run #411 (46636211921); both APIs passed the plateau gate; residual PSS observations recorded below |
 | 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | NOT IMPLEMENTED |
 | 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | NOT IMPLEMENTED |
 | 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | NOT IMPLEMENTED |
