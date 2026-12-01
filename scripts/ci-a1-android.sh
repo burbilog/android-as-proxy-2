@@ -141,8 +141,9 @@ clear_blackhole() {
 }
 
 restore_device_idle() {
+  adb shell dumpsys battery reset >/dev/null 2>&1 || true
   adb shell dumpsys deviceidle unforce >/dev/null 2>&1 || true
-  adb shell am set-inactive "$PKG" false >/dev/null 2>&1 || true
+  adb shell am set-inactive --user 0 "$PKG" false >/dev/null 2>&1 || true
 }
 
 cleanup() {
@@ -811,10 +812,19 @@ if ! adb shell dumpsys deviceidle force-idle >/dev/null; then
   adb shell dumpsys deviceidle >&2 || true
   exit 1
 fi
-if ! adb shell am set-inactive "$PKG" true >/dev/null; then
-  echo 'A1 could not set the AAP2 package inactive' >&2
-  adb shell dumpsys deviceidle >&2 || true
-  exit 1
+# App Standby is globally paroled while the emulator reports charging.
+# Simulate unplugged power before forcing the package inactive, then restore
+# the emulator's original battery state in restore_device_idle/EXIT cleanup.
+if ! adb shell dumpsys battery unplug >/dev/null; then
+  doze_fail 'A1 could not simulate battery unplug before App Standby'
+fi
+BATTERY_STATE=$(adb shell dumpsys battery | tr -d '\r') ||
+  doze_fail 'A1 could not inspect battery state before App Standby'
+if grep -Eq '(AC|USB|Wireless) powered: true' <<<"$BATTERY_STATE"; then
+  doze_fail 'A1 emulator still reports external power after battery unplug'
+fi
+if ! adb shell am set-inactive --user 0 "$PKG" true >/dev/null; then
+  doze_fail 'A1 could not set the AAP2 package inactive'
 fi
 
 DEEP_STATE=''
@@ -823,8 +833,13 @@ for i in $(seq 1 20); do
   if [[ "$DEEP_STATE" == IDLE || "$DEEP_STATE" == IDLE_MAINTENANCE ]]; then break; fi
   sleep 1
 done
-INACTIVE_STATE=$(adb shell am get-inactive "$PKG" | tr -d '\r')
-if [[ "$DEEP_STATE" != IDLE && "$DEEP_STATE" != IDLE_MAINTENANCE ]] || [[ "$INACTIVE_STATE" != *true* ]]; then
+INACTIVE_STATE=''
+for i in $(seq 1 20); do
+  INACTIVE_STATE=$(adb shell am get-inactive --user 0 "$PKG" | tr -d '\r')
+  if [[ "$INACTIVE_STATE" == *Idle=true* ]]; then break; fi
+  sleep 1
+done
+if [[ "$DEEP_STATE" != IDLE && "$DEEP_STATE" != IDLE_MAINTENANCE ]] || [[ "$INACTIVE_STATE" != *Idle=true* ]]; then
   echo "A1 Doze/App Standby state was not applied: deep=$DEEP_STATE inactive=$INACTIVE_STATE" >&2
   adb shell dumpsys deviceidle >&2 || true
   restore_device_idle
@@ -834,7 +849,7 @@ fi
 # Keep both restrictions active beyond the SSH keepalive interval.
 sleep 60
 DEEP_AFTER_WAIT=$(adb shell dumpsys deviceidle get deep | tr -d '\r' | tail -1)
-INACTIVE_AFTER_WAIT=$(adb shell am get-inactive "$PKG" | tr -d '\r')
+INACTIVE_AFTER_WAIT=$(adb shell am get-inactive --user 0 "$PKG" | tr -d '\r')
 if [[ "$DEEP_AFTER_WAIT" != IDLE && "$DEEP_AFTER_WAIT" != IDLE_MAINTENANCE ]] || [[ "$INACTIVE_AFTER_WAIT" != *true* ]]; then
   echo "A1 Doze/App Standby did not remain active: deep=$DEEP_AFTER_WAIT inactive=$INACTIVE_AFTER_WAIT" >&2
   adb shell dumpsys deviceidle >&2 || true
@@ -851,7 +866,7 @@ RESTORED_DEEP=''
 RESTORED_INACTIVE=''
 for i in $(seq 1 20); do
   RESTORED_DEEP=$(adb shell dumpsys deviceidle get deep | tr -d '\r' | tail -1)
-  RESTORED_INACTIVE=$(adb shell am get-inactive "$PKG" | tr -d '\r')
+  RESTORED_INACTIVE=$(adb shell am get-inactive --user 0 "$PKG" | tr -d '\r')
   if [[ "$RESTORED_DEEP" != IDLE && "$RESTORED_DEEP" != IDLE_MAINTENANCE ]] && [[ "$RESTORED_INACTIVE" == *false* ]]; then break; fi
   sleep 1
 done
