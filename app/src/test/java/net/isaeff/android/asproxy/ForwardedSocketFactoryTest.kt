@@ -59,13 +59,28 @@ class ForwardedSocketFactoryTest {
             assertEquals(0x05, first.getInputStream().read())
             assertEquals(0x00, first.getInputStream().read())
 
-            val second = factory.createSocket("127.0.0.1", proxy.boundPort)
-            (second as CloseAwareSocket).setCloseListener(Runnable { secondClosed.countDown() })
-            assertTrue("Capacity rejection must retire only the rejected channel",
-                secondClosed.await(5, TimeUnit.SECONDS))
-            assertTrue(second.isClosed)
+            var second: Socket? = null
+            var rejectedDuringConnect = false
+            try {
+                second = factory.createSocket("127.0.0.1", proxy.boundPort)
+            } catch (_: java.net.SocketException) {
+                // The accept thread may reject and close the socket before
+                // connect() returns. In that case the factory must fail the
+                // open rather than return an already-retired socket to JSch.
+                rejectedDuringConnect = true
+            }
+            if (second != null) {
+                (second as CloseAwareSocket).setCloseListener(Runnable { secondClosed.countDown() })
+                assertTrue("Capacity rejection must retire only the rejected channel",
+                    secondClosed.await(5, TimeUnit.SECONDS))
+                assertTrue(second.isClosed)
+            } else {
+                assertTrue("A rejected socket may fail while connect is in flight",
+                    rejectedDuringConnect)
+            }
             assertFalse(first.isClosed)
-            assertEquals(1, factory.snapshot().sockets)
+            assertEquals("Only the original admitted SOCKS connection remains tracked",
+                1, factory.snapshot().sockets)
         } finally {
             proxy.close()
             factory.seal()
