@@ -630,7 +630,7 @@ The per-cycle thread inventory identifies the main changes:
 
 The new thread inventory records every TID/name on every cycle. The 100-cycle run must confirm that Binder-pool growth and parent RSS both settle. Do not label the RSS behavior a confirmed leak or a pass until the corrected time series and memory breakdown are reviewed.
 
-The existing churn CSV already records parent and child RSS, thread count and FD count at baseline and after every replacement. The current summary checks only thread/FD high-water bounds; it does not yet calculate RSS trend/plateau or retain per-thread identities. These are explicit additions to the 100-cycle run.
+The 3346268 run recorded only per-cycle RSS/thread/FD counts and high-water summaries. Commit `de0e422` added per-cycle parent/child thread TID/name inventories and the RSS trend analyzer; commit `8e4b510` corrected memory-snapshot ordering so `dumpsys meminfo` is outside the per-cycle series. The 100-cycle run `46611339101` was started before that correction and is diagnostic evidence only for RSS plateau; a corrected 100-cycle run is required for acceptance.
 
 Other confirmed results on both APIs:
 - the original child retired during TCP blackhole in 45–46 seconds; SOCKS payload recovered 11–12 seconds after connectivity was restored;
