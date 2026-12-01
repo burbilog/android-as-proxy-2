@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   build:
+    if: github.head_ref != 'test/ntfy-push-delivery-probe'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -121,3 +122,14 @@ jobs:
           path: app/build/outputs/apk/androidTest/github/debug/app-github-debug-androidTest.apk
           if-no-files-found: error
           retention-days: 7
+
+  notification-probe:
+    if: github.event_name == 'pull_request' && github.head_ref == 'test/ntfy-push-delivery-probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Hold run open for push delivery test
+        run: |
+          echo "Starting 150-second notification aggregation probe."
+          sleep 150
+          echo "Notification aggregation probe complete."
