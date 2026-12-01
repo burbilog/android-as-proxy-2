@@ -519,9 +519,15 @@ Also passed on both APIs:
 
 Source inspection confirms that the pinned JSch 2.28.8 `ChannelForwardedTCPIP` path closes the channel after one directional EOF, while `Channel.eof_remote()` closes the forwarded socket output stream instead of half-closing it. The same relevant behavior is present in the checked upstream master source; no directly applicable upstream fix was found in the targeted issue/PR search.
 
-A narrow AAP2-local replacement for `ChannelForwardedTCPIP` is now being validated. It preserves directional EOF, waits for the opposite direction to finish, and uses a close notification from the SOCKS connection owner to ensure that timed-out or retired connections do not leave a JSch channel behind. See [JSCH_2.28.8_AAP2_PATCH.md](JSCH_2.28.8_AAP2_PATCH.md). The R14 CI check has been changed from a warning to a strict gate. The patch has not yet passed CI.
+A narrow AAP2-local replacement for `ChannelForwardedTCPIP` is now being validated. It preserves directional EOF, waits for the opposite direction to finish, and uses a close notification from the SOCKS connection owner to ensure that timed-out or retired connections do not leave a JSch channel behind. See [JSCH_2.28.8_AAP2_PATCH.md](JSCH_2.28.8_AAP2_PATCH.md). The R14 CI check has been changed from a warning to a strict gate.
 
-Still outstanding: 100 replacement cycles on explicit workflow dispatch, a multi-hour/24-hour unattended soak, and physical TC21 / Cruise2 acceptance. The successful run above is emulator evidence only.
+The first patch CI run at commit `0da34986326cf3d5d0640e46cfeffe2f6262a005` did not pass. The Android unit-test failure was in the new admission-rejection test: the production socket may be closed by the accept thread while `Socket.connect()` is still in progress, correctly causing the factory to throw rather than return a retired socket. The test now accepts both legal race outcomes and verifies that only the originally admitted socket remains tracked.
+
+The API 30 E2E workload also failed before reaching R14. The seeded `invalid` SOCKS-auth-method operation received EOF instead of the required `05 FF` reply. This exposed a real bug in the first owner-close callback: it closed the JSch-side socket immediately after every SOCKS handler finished, discarding graceful protocol replies before the JSch reader could forward them. The callback is now limited to forced timeout/error/shutdown paths; normal EOF, negotiation completion, and DNS/CONNECT failure replies are allowed to drain. A dedicated regression test verifies the unsupported-method response through the tracked forwarded socket. A further monotonic 180-second wait bound prevents a JSch channel from waiting forever if the opposite EOF never arrives. See [JSCH_2.28.8_AAP2_PATCH.md](JSCH_2.28.8_AAP2_PATCH.md).
+
+These fixes are committed and a fresh CI run is in progress; no successful result is claimed yet.
+
+Still outstanding: strict R14 on both API 30/34, 100 replacement cycles on explicit workflow dispatch, a multi-hour/24-hour unattended soak, and physical TC21 / Cruise2 acceptance. Emulator evidence does not replace physical-device acceptance.
 
 ## 5. Security and compatibility invariants
 
