@@ -216,7 +216,12 @@ internal class TransportGeneration(
         proxy.start()
         return synchronized(lock) {
             check(reason == null) { "SSH generation retired" }
-            ForwardedSocketFactory(proxy.boundPort).also { forwarded = it }
+            ForwardedSocketFactory(proxy.boundPort).also {
+                // Closing a SOCKS connection must also retire its JSch
+                // reverse-forward channel, including after directional EOF.
+                proxy.onClientClosed = it::closePeerPort
+                forwarded = it
+            }
         }
     }
 
