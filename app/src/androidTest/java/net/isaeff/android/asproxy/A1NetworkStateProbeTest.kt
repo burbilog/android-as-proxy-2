@@ -78,6 +78,10 @@ class A1NetworkStateProbeTest {
                 .put("generation_id", generation?.id ?: JSONObject.NULL)
                 .put("phase", generation?.phase?.name ?: JSONObject.NULL)
                 .put("stop_reason", generation?.reason?.name ?: JSONObject.NULL)
+                .put("last_retirement_generation",
+                    diagnostics.lastRetirement?.generation ?: JSONObject.NULL)
+                .put("last_retirement_wall_ms",
+                    diagnostics.lastRetirement?.atWallMs ?: JSONObject.NULL)
                 .put("last_retirement_reason",
                     diagnostics.lastRetirement?.reason?.name ?: JSONObject.NULL)
                 .put("retry_action", diagnostics.retry?.action?.name ?: JSONObject.NULL)
