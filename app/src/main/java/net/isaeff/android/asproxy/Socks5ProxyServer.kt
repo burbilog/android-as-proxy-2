@@ -56,6 +56,11 @@ class Socks5ProxyServer internal constructor(
     // No socket I/O, callbacks or waits while holding this lock.
     private val registryLock = Any()
     private val connections = mutableSetOf<Connection>()
+
+    // The remote source port identifies the corresponding JSch-owned socket.
+    // Invoked outside registryLock after the accepted socket has been closed.
+    @Volatile
+    internal var onClientClosed: ((Int) -> Unit)? = null
     private var sealed = false
     private var closeStarted = false
     private var starting = false
@@ -343,6 +348,7 @@ class Socks5ProxyServer internal constructor(
 
     private fun closeOwnedSockets(connection: Connection) {
         val peer = synchronized(registryLock) { connection.peer }
+        val remotePort = connection.client.port
         try {
             closeQuietly(connection.client)
             peer?.let(::closeQuietly)
@@ -350,6 +356,13 @@ class Socks5ProxyServer internal constructor(
             synchronized(registryLock) {
                 connection.socketsClosed = true
                 finalizeIfComplete(connection)
+            }
+            if (remotePort in 1..65535) {
+                try {
+                    onClientClosed?.invoke(remotePort)
+                } catch (_: RuntimeException) {
+                    // Socket cleanup/accounting must not depend on the callback.
+                }
             }
         }
     }
