@@ -40,6 +40,12 @@ public class ChannelForwardedTCPIP extends Channel {
 
   private static final int TIMEOUT = 10 * 1000;
 
+  // Backstop for peers that never send the opposite-direction EOF. The SOCKS
+  // relay uses the same 180s half-close idle budget and normally closes the
+  // owned socket first; this also bounds channels after short negotiation
+  // replies whose SOCKS registry entry has already been retired.
+  private static final long HALF_CLOSE_WAIT_MS = 180_000L;
+
   private Socket socket = null;
   private ForwardedTCPIPDaemon daemon = null;
   private Config config = null;
@@ -105,10 +111,15 @@ public class ChannelForwardedTCPIP extends Channel {
           // SSH channel EOF closes only this direction. Keep the channel open
           // for data in the opposite direction until remote EOF or owner close.
           if (socket instanceof CloseAwareSocket) {
+            long deadline = System.nanoTime() + HALF_CLOSE_WAIT_MS * 1_000_000L;
             synchronized (this) {
               while (thread != null && !close && !eof_remote && !socket.isClosed()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L) {
+                  break;
+                }
                 try {
-                  wait();
+                  wait(remaining / 1_000_000L, (int) (remaining % 1_000_000L));
                 } catch (InterruptedException e) {
                   Thread.currentThread().interrupt();
                   break;
