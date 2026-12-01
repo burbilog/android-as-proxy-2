@@ -1,5 +1,6 @@
 package net.isaeff.android.asproxy
 
+import com.jcraft.jsch.CloseAwareSocket
 import com.jcraft.jsch.SocketFactory
 import java.io.IOException
 import java.net.InetAddress
@@ -8,6 +9,7 @@ import java.net.Socket
 import java.net.SocketException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Session-local factory for JSch reverse-forward channels. A retired
@@ -30,6 +32,7 @@ internal class ForwardedSocketFactory(
 
     private val lock = Any()
     private val sockets = mutableSetOf<TrackedSocket>()
+    private val socketsByLocalPort = mutableMapOf<Int, TrackedSocket>()
     private var creating = 0
     private var allocating = 0
     private var sealed = false
@@ -38,16 +41,47 @@ internal class ForwardedSocketFactory(
     data class Snapshot(val sockets: Int, val creating: Int, val sealed: Boolean)
     fun snapshot() = synchronized(lock) { Snapshot(sockets.size, creating, sealed) }
 
-    private inner class TrackedSocket : Socket() {
-        // Serialize competing close calls; remove only after the underlying
-        // close has returned, not on the first close request.
-        @Synchronized
-        override fun close() {
-            super.close()
-            synchronized(lock) {
-                sockets.remove(this)
-                checkTermination()
+    private inner class TrackedSocket : Socket(), CloseAwareSocket {
+        private val registeredLocalPort = AtomicInteger(-1)
+        private var closeListener: Runnable? = null
+
+        fun rememberLocalPort(port: Int) {
+            check(port in 1..65535)
+            check(registeredLocalPort.compareAndSet(-1, port))
+        }
+
+        override fun setCloseListener(listener: Runnable) {
+            val invokeNow = synchronized(this) {
+                if (isClosed) true else {
+                    closeListener = listener
+                    false
+                }
             }
+            if (invokeNow) listener.run()
+        }
+
+        // The accepted SOCKS socket can retire this channel independently of
+        // SSH EOF. Notify the JSch reader only after the local socket is closed.
+        override fun close() {
+            var callback: Runnable? = null
+            synchronized(this) {
+                try {
+                    super.close()
+                } finally {
+                    if (isClosed) {
+                        val localPort = registeredLocalPort.getAndSet(-1)
+                        synchronized(lock) {
+                            sockets.remove(this)
+                            if (localPort > 0 && socketsByLocalPort[localPort] === this)
+                                socketsByLocalPort.remove(localPort)
+                            checkTermination()
+                        }
+                        callback = closeListener
+                        closeListener = null
+                    }
+                }
+            }
+            callback?.run()
         }
     }
 
@@ -80,6 +114,11 @@ internal class ForwardedSocketFactory(
                 InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port), connectTimeoutMs)
             synchronized(lock) {
                 if (sealed) throw SocketException("Forwarded socket factory retired")
+                val localPort = next.localPort
+                if (localPort !in 1..65535 || socketsByLocalPort.containsKey(localPort))
+                    throw SocketException("Invalid or duplicate forwarded socket source port")
+                next.rememberLocalPort(localPort)
+                socketsByLocalPort[localPort] = next
             }
             return next
         } catch (e: Exception) {
@@ -96,6 +135,15 @@ internal class ForwardedSocketFactory(
 
     override fun getInputStream(socket: Socket) = socket.getInputStream()
     override fun getOutputStream(socket: Socket) = socket.getOutputStream()
+
+    /**
+     * Called when the SOCKS listener closes an accepted socket. Its peer port
+     * is the local ephemeral port of the JSch-owned socket.
+     */
+    fun closePeerPort(remotePort: Int) {
+        val socket = synchronized(lock) { socketsByLocalPort[remotePort] }
+        socket?.let(::closeQuietly)
+    }
 
     /** Safe to call from a cancellation signal: no socket I/O. */
     fun seal() = synchronized(lock) {
