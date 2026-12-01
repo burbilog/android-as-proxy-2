@@ -40,6 +40,7 @@ class ForwardedSocketFactoryTest {
             proxy.close()
             factory.seal()
         }
+        assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
         assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
     }
 
