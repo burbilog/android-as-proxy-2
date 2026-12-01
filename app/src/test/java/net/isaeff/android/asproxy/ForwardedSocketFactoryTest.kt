@@ -1,0 +1,55 @@
+package net.isaeff.android.asproxy
+
+import com.jcraft.jsch.CloseAwareSocket
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+class ForwardedSocketFactoryTest {
+    private val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+
+    @Test fun peerConnectionCloseClosesOnlyItsTrackedJschSocketAndNotifiesOwner() {
+        ServerSocket(0, 16, loopback).use { listener ->
+            val accepted = AtomicReference<Socket?>()
+            val acceptedLatch = CountDownLatch(1)
+            val acceptor = Thread {
+                try {
+                    accepted.set(listener.accept())
+                } finally {
+                    acceptedLatch.countDown()
+                }
+            }.apply { isDaemon = true; start() }
+
+            val factory = ForwardedSocketFactory(listener.localPort)
+            val socket = factory.createSocket("127.0.0.1", listener.localPort)
+            val closeNotified = CountDownLatch(1)
+            (socket as CloseAwareSocket).setCloseListener(Runnable { closeNotified.countDown() })
+            val sourcePort = socket.localPort
+            assertTrue(sourcePort in 1..65535)
+            assertTrue(acceptedLatch.await(5, TimeUnit.SECONDS))
+
+            try {
+                factory.closePeerPort(sourcePort + 1)
+                assertFalse("A different peer port must not close this socket", socket.isClosed)
+
+                factory.closePeerPort(sourcePort)
+                assertTrue("The owning SOCKS connection must close its JSch socket",
+                    closeNotified.await(5, TimeUnit.SECONDS))
+                assertTrue(socket.isClosed)
+                assertEquals(0, factory.snapshot().sockets)
+            } finally {
+                factory.seal()
+                accepted.get()?.close()
+                acceptor.join(5000)
+            }
+            assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+}
