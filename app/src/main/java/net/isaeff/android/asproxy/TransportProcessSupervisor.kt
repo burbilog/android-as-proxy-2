@@ -70,15 +70,21 @@ internal class TransportProcessSupervisor(
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val affected = synchronized(lifecycleLock) {
+            val result = synchronized(lifecycleLock) {
                 if (destroyed || defaultNetwork == network) return
-                val changed = observedNetwork
+                // A null initial default network is not a handover unless an
+                // SSH attempt has already started without connectivity.
+                val changed = observedNetwork || activeAttempt != null
                 observedNetwork = true
                 defaultNetwork = network
                 networkAvailable.trySend(Unit)
-                if (changed) activeAttempt else null
+                changed to if (changed) activeAttempt else null
             }
-            affected?.requestStop(StopReason.NETWORK)
+            if (result.first) {
+                DiagnosticEvents.event(DiagnosticEvents.Code.NETWORK_CHANGED,
+                    generationSequence.get())
+            }
+            result.second?.requestStop(StopReason.NETWORK)
         }
 
         override fun onLost(network: Network) {
@@ -87,6 +93,8 @@ internal class TransportProcessSupervisor(
                 defaultNetwork = null
                 activeAttempt
             }
+            DiagnosticEvents.event(DiagnosticEvents.Code.NETWORK_LOST,
+                generationSequence.get(), DiagnosticEvents.Severity.WARN)
             affected?.requestStop(StopReason.NETWORK)
         }
     }
@@ -131,6 +139,15 @@ internal class TransportProcessSupervisor(
         var registered = false
         try {
             try {
+                // Seed the default network before registering. Otherwise a
+                // delayed initial onAvailable callback can be mistaken for
+                // the first network rather than a real handover.
+                synchronized(lifecycleLock) {
+                    if (!destroyed) {
+                        defaultNetwork = connectivityManager?.activeNetwork
+                        observedNetwork = defaultNetwork != null
+                    }
+                }
                 connectivityManager?.registerDefaultNetworkCallback(networkCallback)
                 registered = connectivityManager != null
             } catch (_: RuntimeException) {
