@@ -1,6 +1,7 @@
 package net.isaeff.android.asproxy
 
 import com.jcraft.jsch.CloseAwareSocket
+import java.io.DataInputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -42,6 +43,73 @@ class ForwardedSocketFactoryTest {
         }
         assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
         assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
+    }
+
+    @Test fun halfCloseTimeoutClosesTheMatchingForwardedSocket() {
+        ServerSocket(0, 16, loopback).use { target ->
+            val acceptedTarget = AtomicReference<Socket?>()
+            val targetAccepted = CountDownLatch(1)
+            val targetEof = CountDownLatch(1)
+            val releaseTarget = CountDownLatch(1)
+            val targetThread = Thread {
+                val peer = target.accept()
+                acceptedTarget.set(peer)
+                targetAccepted.countDown()
+                if (peer.getInputStream().read() == -1) targetEof.countDown()
+                releaseTarget.await()
+            }.apply { isDaemon = true; start() }
+
+            val proxy = Socks5ProxyServer(
+                port = 0,
+                halfCloseIdleMs = 100L,
+                scanIntervalMs = 10L
+            )
+            proxy.start()
+            val factory = ForwardedSocketFactory(proxy.boundPort)
+            proxy.onClientClosed = factory::closePeerPort
+            val socket = factory.createSocket("127.0.0.1", proxy.boundPort)
+            socket.soTimeout = 5_000
+            val closeNotified = CountDownLatch(1)
+            (socket as CloseAwareSocket).setCloseListener(Runnable { closeNotified.countDown() })
+
+            try {
+                val input = DataInputStream(socket.getInputStream())
+                socket.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
+                socket.getOutputStream().flush()
+                assertEquals(0x05, input.readUnsignedByte())
+                assertEquals(0x00, input.readUnsignedByte())
+
+                val port = target.localPort
+                socket.getOutputStream().write(byteArrayOf(
+                    0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1,
+                    (port ushr 8).toByte(), port.toByte()
+                ))
+                socket.getOutputStream().flush()
+                val reply = ByteArray(10)
+                input.readFully(reply)
+                assertEquals(0x05, reply[0].toInt() and 0xff)
+                assertEquals(0x00, reply[1].toInt() and 0xff)
+                assertTrue(targetAccepted.await(5, TimeUnit.SECONDS))
+
+                // Client-first half-close: target receives EOF but deliberately
+                // keeps its output open so the SOCKS idle deadline must abort it.
+                socket.shutdownOutput()
+                assertTrue("Target did not receive the propagated EOF",
+                    targetEof.await(5, TimeUnit.SECONDS))
+                assertTrue("Half-close timeout did not retire the paired JSch socket",
+                    closeNotified.await(5, TimeUnit.SECONDS))
+                assertTrue(socket.isClosed)
+                assertEquals(1L, proxy.terminationCount(Socks5ProxyServer.CloseReason.HALF_CLOSE_TIMEOUT))
+            } finally {
+                proxy.close()
+                factory.close()
+                releaseTarget.countDown()
+                acceptedTarget.get()?.close()
+                targetThread.join(5_000)
+            }
+            assertTrue(proxy.awaitTermination(5, TimeUnit.SECONDS))
+            assertTrue(factory.awaitTermination(5, TimeUnit.SECONDS))
+        }
     }
 
     @Test fun unsupportedSocksMethodReplyDrainsBeforeForwardedSocketRetirement() {
