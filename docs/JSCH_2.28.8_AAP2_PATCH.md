@@ -1,6 +1,6 @@
 # AAP2 local patch for mwiede/JSch 2.28.8
 
-**Status:** Narrow compatibility patch under CI validation; not a release claim.
+**Status:** Narrow compatibility patch passed GitHub CI on Android API 30 and API 34, including real OpenSSH reverse-forward R14 tests. Physical-device and soak acceptance remain open; this is not a release claim.
 
 ## Why this patch exists
 
@@ -54,4 +54,6 @@ The strict CI R14 test must pass on both API 30 and API 34:
 - local-first EOF waits for the opposite EOF only up to a monotonic 180-second idle backstop, refreshed by reverse-direction SSH payload;
 - existing 25-cycle process churn, resource high-water checks, blackhole recovery, 64-slot capacity, Direct Boot and update tests remain green.
 
-A CI pass is still emulator evidence only. Physical TC21 / Cruise2 testing and the multi-hour/24-hour soak remain separate gates.
+Validation passed at AAP2 commit `a23f5cc13cca4ed2fa87086ab81b4ec591d35334`: [A1 E2E run 46595934105](https://github.com/burbilog/android-as-proxy-2/actions/runs/46595934105) passed on both API 30 and API 34. Both client-first and target-first half-close passed, including target-side payload verification. The Android build and unit tests passed in [run 46595934002](https://github.com/burbilog/android-as-proxy-2/actions/runs/46595934002), which executed the patched JAR packaging tasks.
+
+This is emulator evidence only. Physical TC21 / Cruise2 testing, the explicit 100-cycle workflow-dispatch run, and the multi-hour/24-hour soak remain separate gates.
