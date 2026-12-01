@@ -537,7 +537,7 @@ for name in ("wifi", "cellular", "ethernet", "vpn"):
     if item.get("transport_" + name):
         print(name)
         raise SystemExit(0)
-print("none" if not item.get("network_present") else "other")
+print("none" if not item.get("network_present") or not item.get("internet") else "other")
 PY
 }
 
@@ -553,14 +553,6 @@ network_generation() {
 import json, sys
 value = json.loads(sys.argv[1]).get("generation_id")
 print("" if value is None else int(value))
-PY
-}
-
-network_retry_delay() {
-  python3 - "$1" <<'PY'
-import json, sys
-value = json.loads(sys.argv[1]).get("retry_delay_ms")
-print(0 if value is None else int(value))
 PY
 }
 
@@ -1312,7 +1304,7 @@ run_airplane_outage 1800 "airplane-30m" "$BASE_KIND" || exit 1
 
 # Release the monitor only after all network restoration checks have passed.
 adb shell -T "run-as $PKG touch files/a1-ci-network-monitor-release"
-wait "$NETWORK_TEST_PID"
+wait "$TEST_PID"
 adb shell -T "run-as $PKG cat files/a1-ci-network-snapshots.jsonl" > "$NETWORK_MONITOR_FILE"
 python3 - "$NETWORK_MONITOR_FILE" <<'PY'
 import json, sys
