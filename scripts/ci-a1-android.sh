@@ -505,16 +505,20 @@ capture_thread_inventory() {
   [ "$captured" -gt 0 ]
 }
 
-capture_memory_snapshot() {
+capture_proc_memory_snapshot() {
   local cycle="$1" role="$2" pid="$3"
   {
-    printf '\n=== cycle=%s process=%s pid=%s ===\n' "$cycle" "$role" "$pid"
-    echo '--- dumpsys meminfo ---'
-    timeout 15 adb shell dumpsys meminfo "$pid" || echo 'dumpsys meminfo unavailable'
-    echo '--- proc status ---'
+    printf '\n=== cycle=%s process=%s pid=%s proc ===\n' "$cycle" "$role" "$pid"
     timeout 5 adb shell -T "cat /proc/$pid/status" || echo '/proc status unavailable'
-    echo '--- smaps_rollup ---'
     timeout 5 adb shell -T "cat /proc/$pid/smaps_rollup" || echo 'smaps_rollup unavailable'
+  } >> "$MEMORY_FILE"
+}
+
+capture_dumpsys_meminfo() {
+  local cycle="$1" role="$2" pid="$3"
+  {
+    printf '\n=== cycle=%s process=%s pid=%s dumpsys ===\n' "$cycle" "$role" "$pid"
+    timeout 15 adb shell dumpsys meminfo "$pid" || echo 'dumpsys meminfo unavailable'
   } >> "$MEMORY_FILE"
 }
 
@@ -529,9 +533,13 @@ sample_transport_resources() {
     "$parent_metrics" "$child" "$child_metrics" >> "$METRICS_FILE"
   capture_thread_inventory "$cycle" parent "$PARENT_PID" || return 1
   capture_thread_inventory "$cycle" child "$child" || return 1
-  if (( cycle % 25 == 0 )); then
-    capture_memory_snapshot "$cycle" parent "$PARENT_PID" || return 1
-    capture_memory_snapshot "$cycle" child "$child" || return 1
+  if (( cycle > 0 && cycle % 25 == 0 )); then
+    capture_proc_memory_snapshot "$cycle" parent "$PARENT_PID" || return 1
+    capture_proc_memory_snapshot "$cycle" child "$child" || return 1
+    if (( cycle == CHURN_CYCLES )); then
+      capture_dumpsys_meminfo "$cycle" parent "$PARENT_PID" || return 1
+      capture_dumpsys_meminfo "$cycle" child "$child" || return 1
+    fi
   fi
 }
 
@@ -570,6 +578,13 @@ printf 'cycle\tprocess\tpid\ttid\tcomm\n' > "$THREADS_FILE"
 BASE_CHILD=$(process_pid "$PKG.transport")
 single_pid "$BASE_CHILD"
 payload_ok
+# Take the potentially intrusive dumpsys snapshot before the cycle-0 baseline.
+# During the run, use only /proc status/smaps_rollup at 25-cycle intervals so
+# the memory observer cannot create artificial RSS steps in the time series.
+capture_dumpsys_meminfo 0 parent "$PARENT_PID"
+capture_dumpsys_meminfo 0 child "$BASE_CHILD"
+capture_proc_memory_snapshot 0 parent "$PARENT_PID"
+capture_proc_memory_snapshot 0 child "$BASE_CHILD"
 sample_transport_resources 0 "$BASE_CHILD" || {
   echo 'A1 could not capture baseline process resources' >&2
   fault_evidence
@@ -620,7 +635,7 @@ if ! python3 "$ROOT/scripts/analyze_transport_churn.py" "${ANALYZER_ARGS[@]}" |
   fault_evidence
   exit 1
 fi
-echo "A1 PASS: $CHURN_CYCLES child replacements; per-cycle process/thread inventory and memory snapshots captured"
+echo "A1 PASS: $CHURN_CYCLES child replacements; per-cycle process/thread inventory and non-intrusive memory snapshots captured"
 timeout 30 adb unroot
 timeout 30 adb wait-for-device
 [ "$(adb shell id -u | tr -d '\r')" = 2000 ]

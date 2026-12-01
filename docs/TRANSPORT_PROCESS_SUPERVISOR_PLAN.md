@@ -608,21 +608,27 @@ The A1 E2E run [46598809765](https://github.com/burbilog/android-as-proxy-2/acti
 | Measurement | API 30 | API 34 |
 | --- | ---: | ---: |
 | SIGKILL/replacement cycles | 25/25 | 25/25 |
-| Recovery after each SIGKILL | 12–13 s | 12–13 s |
-| Parent RSS, baseline → end | 114,288 → 121,708 KiB | 108,000 → 108,600 KiB |
-| Parent RSS high-water | 121,708 KiB (+7,420 KiB / +7.25 MiB) | 109,412 KiB (+1,412 KiB / +1.38 MiB) |
-| Parent RSS OLS slope, cycles 0–25 | +301.6 KiB/cycle | −5.3 KiB/cycle |
-| Parent threads, baseline → high-water → end | 23 → 24 → 23 | 22 → 24 → 23 |
+| Recovery after each SIGKILL | 13 s | 13 s |
+| Parent RSS, cycle 0 → cycle 25 (CSV VmRSS) | 113,364 → 117,224 KiB | 108,980 → 116,636 KiB |
+| Parent RSS high-water (CSV VmRSS) | 119,036 KiB (+5,672 KiB) | 117,960 KiB (+8,980 KiB) |
+| Parent RSS OLS slope, cycles 0–25 | +86.0 KiB/cycle | +80.5 KiB/cycle |
+| Parent RSS slope, cycles 13–25 | +7.3 KiB/cycle | +48.8 KiB/cycle |
+| Parent threads, baseline → high-water → end | 23 → 24 → 23 | 23 → 24 → 24 |
 | Parent FDs, baseline → maximum | 56 → 56 | 79 → 79 |
-| Child RSS, baseline → maximum | 113,168 → 113,576 KiB | 106,744 → 106,744 KiB |
-| Child threads, baseline → maximum | 35 → 35 | 35 → 35 |
+| Child RSS, baseline → end / maximum | 112,356 → 112,516 / 112,940 KiB | 106,364 → 104,852 / 107,152 KiB |
+| Child threads, baseline → end / maximum | 34 → 30 / 34 | 35 → 29 / 35 |
 | Child FDs, baseline → maximum | 53 → 53 | 75 → 75 |
 
-**Correction to earlier informal summaries:** the approximately 7.4 MiB Parent RSS increase is on API 30, not API 34. API 34 increased by approximately 1.4 MiB at its high-water mark, but ended only 600 KiB above baseline. The raw API 30 CSV shows a near-monotonic increase and an OLS slope of approximately +301.6 KiB per replacement over cycles 0–25; this is suspicious and is not evidence of a plateau. API 34's full-run slope was approximately −5.3 KiB/cycle despite short-lived peaks.
+**Correction to earlier informal summaries:** the apparent +7 MiB RSS increase is not consistently associated with one Android API. In the original 3346268 run it was API 30 (+7.25 MiB high-water) while API 34 was +1.38 MiB; in the newer instrumented 25-cycle run below, API 34 reached +8.77 MiB high-water while API 30 reached +5.54 MiB. The platform attribution is therefore run-dependent and must not be treated as an API-specific defect.
 
-The per-cycle thread counts show API 30 at 23 initially, briefly 22 at cycles 4–5, 24 at cycles 7–10, then back to 23 through cycle 25. API 34 starts at 22, reaches 24 at cycles 2–3, then remains at 23 through cycle 25. Thus API 30's high-water increase is transient in the count series; API 34 retains one additional thread relative to its initial baseline. No thread IDs or names were collected, so neither thread can yet be attributed to the supervisor's HandlerThread, Binder pool or another runtime component. The 100-cycle run must identify these threads and their first/last-seen cycles.
+The newer 25-cycle run also exposed a measurement-order problem. Its cycle-0 CSV baseline was sampled **before** the first `dumpsys meminfo` snapshot, while all later cycle samples were taken after it. The post-snapshot `/proc/status` and `smaps_rollup` values differed materially from that pre-snapshot baseline. It is not proven whether `dumpsys` itself, runtime memory bookkeeping, or elapsed warm-up caused the step. Consequently, the 25-cycle VmRSS slopes are diagnostic only and cannot establish a leak or plateau. The harness is being corrected so that the initial `dumpsys meminfo` runs before cycle 0, only non-intrusive `/proc/status` and `smaps_rollup` reads occur during the time series, and the final `dumpsys meminfo` runs after the last sample.
 
-The API 30 RSS trend requires investigation. It may reflect retained allocations, allocator/heap expansion or another process-level effect; the current VmRSS-only series cannot distinguish these. The new run will retain periodic dumpsys meminfo, /proc status and smaps_rollup snapshots. Do not label this a confirmed leak or a pass until the breakdown and 100-cycle trend are reviewed.
+The per-cycle thread inventory identifies the main changes:
+- The `AAP2-transport-` Linux thread name is the supervisor's per-attempt parent IPC HandlerThread (Linux comm truncates the longer name). Its TID changes on every replacement and the previous TID is absent at the next sample on both APIs. This thread is not accumulating.
+- `Binder:<parent-pid>_<n>` / `binder:<parent-pid>_<n>` entries are Android Binder-pool threads. One additional Binder thread appeared and persisted on API 30; API 34 added one early and another around cycle 15. Binder-pool threads are process-level runtime workers, not per-generation AAP2 HandlerThreads. Their count must still be watched for a plateau over 100 cycles.
+- `DefaultDispatch` is the truncated Kotlin coroutine dispatcher worker name. A worker appeared transiently and later exited on API 30; an existing worker exited early on API 34. These are pooled workers, not a monotonically accumulating per-generation thread.
+
+The new thread inventory records every TID/name on every cycle. The 100-cycle run must confirm that Binder-pool growth and parent RSS both settle. Do not label the RSS behavior a confirmed leak or a pass until the corrected time series and memory breakdown are reviewed.
 
 The existing churn CSV already records parent and child RSS, thread count and FD count at baseline and after every replacement. The current summary checks only thread/FD high-water bounds; it does not yet calculate RSS trend/plateau or retain per-thread identities. These are explicit additions to the 100-cycle run.
 
@@ -635,16 +641,22 @@ Other confirmed results on both APIs:
 - server-side revoke terminated the Android reverse SOCKS listener;
 - both real reverse-forward half-close directions passed with target-side verification.
 
-The per-API churn artifacts are attached to the A1 run:
-- [API 30 metrics artifact](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765/artifacts/15464245457)
-- [API 34 metrics artifact](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765/artifacts/15462664478)
+The original 3346268 artifacts remain available:
+- [Original API 30 metrics artifact](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765/artifacts/15464245457)
+- [Original API 34 metrics artifact](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765/artifacts/15462664478)
+
+The new per-cycle thread/memory inventory is from [A1 run 46609245583](https://github.com/burbilog/android-as-proxy-2/actions/runs/46609245583):
+- [API 30 inventory artifact](https://github.com/burbilog/android-as-proxy-2/actions/runs/46609245583/artifacts/15467594521)
+- [API 34 inventory artifact](https://github.com/burbilog/android-as-proxy-2/actions/runs/46609245583/artifacts/15469261145)
+
+In the new run, `smaps_rollup` parent RSS changed by +964 KiB on API 30 and −612 KiB on API 34 between the two snapshots; `/proc/status` VmRSS changed by +704 KiB and −52 KiB respectively. These endpoint readings do not corroborate the much larger pre-snapshot CSV end values. This is why the corrected harness takes `dumpsys meminfo` before the baseline and after the final sample, not in the middle of the series.
 
 ### 9.2 Approved remaining work — execute in this order
 
 | Step | Work | Status |
 | --- | --- | --- |
 | 0 | Record the actual 3346268 CI evidence and correct the RSS/API attribution in this plan | PASS — this update |
-| 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | NOT RUN |
+| 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | IN PROGRESS — harness validated at 25 cycles; 100-cycle run 46611339101 active; corrected memory-snapshot ordering is being applied before acceptance |
 | 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | NOT IMPLEMENTED |
 | 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | NOT IMPLEMENTED |
 | 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | NOT IMPLEMENTED |
@@ -656,9 +668,10 @@ The per-API churn artifacts are attached to the A1 run:
 
 **100-cycle process churn**
 - Capture one row per generation, including baseline and every replacement, with parent/child PID, VmRSS, thread count and FD count.
-- Also capture parent thread IDs and `/proc/<pid>/task/<tid>/comm` names at baseline, whenever the thread set changes, and at the end. Record first/last-seen cycle so persistent and transient threads can be distinguished.
+- Capture parent and child thread IDs and `/proc/<pid>/task/<tid>/comm` names on every cycle. Record first/last-seen cycle so persistent and transient threads can be distinguished.
 - Report end-of-run values separately from high-water values. A maximum of 24 threads alone does not prove that 24 remain alive.
-- Analyse RSS in fixed windows and by per-cycle slope. The acceptance question is whether growth settles into a plateau after warm-up, not merely whether the final value is below an arbitrary memory cap. Preserve raw CSV and thread inventories for review.
+- Run `dumpsys meminfo` once before the cycle-0 baseline and once after the final cycle only; it can change runtime memory accounting and must not be interleaved with the RSS time series. At cycles 0/25/50/75/100, capture `/proc/<pid>/status` and `smaps_rollup` only.
+- Analyse RSS in fixed windows and by per-cycle slope. The acceptance question is whether growth settles into a plateau after warm-up, not merely whether the final value is below an arbitrary memory cap. The current explicit gate is a last-half parent VmRSS slope no greater than 16 KiB/cycle and a last-20-cycle mean no more than 512 KiB above the preceding 20-cycle mean. Preserve raw CSV, proc snapshots and thread inventories for review.
 - Keep the existing thread/FD high-water tripwires; do not increase connection, thread or FD limits to make a test pass.
 
 **Doze and App Standby**
