@@ -652,6 +652,7 @@ wait_network_stopped() {
 wait_payload_after_network() {
   local label="$1" before_attempts="$2" timeout_seconds="${3:-120}"
   local started=$SECONDS deadline=$((SECONDS + timeout_seconds)) snapshot attempts
+  local next_sample=$((SECONDS + 5)) elapsed
   while [ "$SECONDS" -lt "$deadline" ]; do
     if payload_ok; then
       snapshot=$(network_sample "$label") || return 1
@@ -663,9 +664,17 @@ wait_payload_after_network() {
       echo "A1 network payload recovered label=$label recovery_seconds=$((SECONDS - started)) attempts=$before_attempts->$attempts"
       return 0
     fi
+    if [ "$SECONDS" -ge "$next_sample" ]; then
+      elapsed=$((SECONDS - started))
+      network_sample "${label}_wait_${elapsed}s" >/dev/null || return 1
+      next_sample=$((SECONDS + 5))
+    fi
     sleep 1
   done
-  echo "A1 network payload recovery timed out label=$label" >&2
+  snapshot=$(network_snapshot 2>/dev/null || printf '{}')
+  network_sample "${label}_timeout" >/dev/null 2>&1 || true
+  echo "A1 network payload recovery timed out label=$label attempts_before=$before_attempts snapshot=$snapshot" >&2
+  fault_evidence >&2 || true
   return 1
 }
 
