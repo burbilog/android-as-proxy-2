@@ -564,6 +564,14 @@ print(json.loads(sys.argv[1]).get("last_retirement_reason") or "")
 PY
 }
 
+network_retirement_generation() {
+  python3 - "$1" <<'PY'
+import json, sys
+value = json.loads(sys.argv[1]).get("last_retirement_generation")
+print("" if value is None else int(value))
+PY
+}
+
 network_airplane_mode() {
   python3 - "$1" <<'PY'
 import json, sys
@@ -624,18 +632,20 @@ wait_network_kind() {
 }
 
 wait_network_retired() {
-  local timeout_seconds="${1:-60}" label="${2:-network_retired}"
-  local deadline=$((SECONDS + timeout_seconds)) snapshot reason
+  local previous_generation="$1" timeout_seconds="${2:-60}" label="${3:-network_retired}"
+  local deadline=$((SECONDS + timeout_seconds)) snapshot reason generation
   while [ "$SECONDS" -lt "$deadline" ]; do
     snapshot=$(network_snapshot) || return 1
     reason=$(network_retirement_reason "$snapshot")
-    if [ "$reason" = NETWORK ]; then
+    generation=$(network_retirement_generation "$snapshot")
+    if [ "$reason" = NETWORK ] && [ -n "$generation" ] &&
+       [ "$generation" != "$previous_generation" ]; then
       network_sample "$label" >/dev/null || return 1
       return 0
     fi
     sleep 1
   done
-  echo "A1 network loss did not retire the child with NETWORK reason: $snapshot" >&2
+  echo "A1 network loss did not retire the expected generation with NETWORK reason: previous=$previous_generation snapshot=$snapshot" >&2
   return 1
 }
 
