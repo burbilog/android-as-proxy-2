@@ -26,7 +26,9 @@ Only the `ChannelForwardedTCPIP` class is replaced. The rest of the pinned JSch 
 - On remote SSH EOF, use `Socket.shutdownOutput()` for the forwarded socket, preserving its input direction. Non-AAP2 socket/daemon behavior falls back to the upstream path.
 - After local EOF, keep the channel alive for the opposite direction until remote EOF or explicit socket-owner closure.
 - Add the optional `CloseAwareSocket` callback. AAP2's tracked forwarded socket implements it.
-- When the SOCKS connection owner finalizes or times out, `Socks5ProxyServer` notifies `ForwardedSocketFactory` using the accepted socket's remote source port. The matching JSch socket is closed and the waiting channel reader is woken. This prevents a half-closed channel from outliving the SOCKS registry entry.
+- For forced timeout/error/shutdown paths, `Socks5ProxyServer` notifies `ForwardedSocketFactory` using the accepted socket's remote source port. The matching JSch socket is closed and the waiting channel reader is woken. This prevents a timed-out half-closed channel from outliving the SOCKS registry entry.
+- Do **not** abort the JSch socket on graceful SOCKS outcomes (`NORMAL_EOF`, `NEGOTIATION_ENDED`, `DNS_FAILED`, or `CONNECT_FAILED`). The SOCKS response and FIN must drain through the JSch reader first. An unconditional owner-close callback discarded the valid `05 FF` unsupported-authentication response in the seeded workload; this was reproduced in API 30 CI and is now covered by a dedicated regression test.
+- A socket rejected before SOCKS admission is closed immediately and its JSch-side connect is failed; no SOCKS response exists to preserve.
 - During generation retirement, closing the forwarded socket factory also wakes all affected channel readers.
 
 This does not change SSH algorithms, authentication, host-key verification, enrollment, forwarding permissions, server configuration or the selected SSH library.
@@ -47,7 +49,7 @@ The strict CI R14 test must pass on both API 30 and API 34:
 
 - client-first: the target receives the full request after EOF, returns the full response, and the client receives it before EOF;
 - target-first: the client receives target EOF, sends its remaining payload, and the target verifies the complete payload;
-- SOCKS connection finalization closes the matching JSch forwarded socket;
+- forced SOCKS timeout/shutdown closes the matching JSch forwarded socket, while graceful protocol replies (including unsupported authentication method) drain before closure;
 - existing 25-cycle process churn, resource high-water checks, blackhole recovery, 64-slot capacity, Direct Boot and update tests remain green.
 
 A CI pass is still emulator evidence only. Physical TC21 / Cruise2 testing and the multi-hour/24-hour soak remain separate gates.
