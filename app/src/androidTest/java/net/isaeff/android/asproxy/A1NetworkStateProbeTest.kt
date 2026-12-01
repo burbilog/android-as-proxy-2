@@ -13,6 +13,8 @@ import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Disposable-emulator probe used by the host-side network-transition test.
@@ -103,12 +105,10 @@ class A1NetworkStateProbeTest {
             val encoded = snapshot().toString()
             history.appendText(encoded + "\n", Charsets.UTF_8)
             temporary.writeText(encoded, Charsets.UTF_8)
-            if (current.exists()) check(current.delete()) {
-                "Could not replace current network snapshot"
-            }
-            check(temporary.renameTo(current)) {
-                "Could not publish current network snapshot"
-            }
+            Files.move(
+                temporary.toPath(), current.toPath(),
+                StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE
+            )
         }
 
         writeSnapshot()
