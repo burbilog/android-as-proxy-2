@@ -1,0 +1,1 @@
+Disposable CI trigger only. The reliability/transport-100-cycle-* push workflow runs 100 transport-child SIGKILL/replacement cycles on Android API 30 and API 34 and uploads per-cycle resource inventories.
