@@ -666,32 +666,36 @@ if ! python3 "$ROOT/scripts/rc3-chaos.py" run --port "$PORT" --target 10.0.2.2 \
 fi
 echo 'RC3 PASS: baseline and recovered 64 greeting/relay capacity after seeded mixed traffic'
 
-# R14 is a separate, explicit compatibility observation. Current JSch
-# forwarded-channel EOF handling may close the opposite direction. Do not
-# represent a successful smoke run as passing R14; a failed R14 remains a
-# candidate-readiness blocker until reviewed/resolved.
-HALF_RC=0
-python3 "$ROOT/scripts/rc3-chaos.py" half-close --port "$PORT" --target 10.0.2.2 || HALF_RC=$?
-[ "$HALF_RC" -le 1 ] || exit "$HALF_RC"
-if [ "$HALF_RC" = 0 ]; then
-  for i in $(seq 1 10); do
-    grep -q '"mode": "target_first"' /tmp/aap2-rc3-target.jsonl && break
-    sleep 0.2
-  done
+# R14 is a release gate: both directional EOF cases must pass through the
+# real Android JSch reverse-forward channel and the controlled target.
+if ! python3 "$ROOT/scripts/rc3-chaos.py" half-close --port "$PORT" --target 10.0.2.2; then
+  echo 'RC3 R14 half-close failed; capture evidence before recovery' >&2
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
 fi
-grep '"event": "target_verified"' /tmp/aap2-rc3-target.jsonl || true
-if [ "$HALF_RC" = 0 ] && python3 - /tmp/aap2-rc3-target.jsonl <<'PY'
+TARGET_EVIDENCE=0
+for i in $(seq 1 50); do
+  if python3 - /tmp/aap2-rc3-target.jsonl <<'PY' >/dev/null 2>&1
 import json, sys
 with open(sys.argv[1]) as source:
     modes = {row['mode'] for row in map(json.loads, source)
              if row['event'] == 'target_verified'}
 assert modes == {'client_first', 'target_first'}, modes
 PY
-then
-  echo 'RC3 R14 PASS: both half-close directions verified at client and target'
-else
-  echo '::warning title=RC3 R14 unresolved::Real SSH half-close did not pass in both directions; candidate gate remains open'
+  then
+    TARGET_EVIDENCE=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$TARGET_EVIDENCE" != 1 ]; then
+  echo 'RC3 R14 target-side evidence missing for one or both directions' >&2
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
 fi
+echo 'RC3 R14 PASS: both half-close directions verified at client and target'
 kill "$CHAOS_PID"
 wait "$CHAOS_PID" || true
 CHAOS_PID=
