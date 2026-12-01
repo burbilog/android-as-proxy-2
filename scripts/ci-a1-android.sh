@@ -630,20 +630,22 @@ wait_network_kind() {
   return 1
 }
 
-wait_network_retired() {
-  local previous_generation="$1" timeout_seconds="${2:-60}" label="${3:-network_retired}"
+# The parent owns the NETWORK cause; STOP is the child generation's
+# generic retirement reason carried by the current IPC protocol.
+wait_network_stopped() {
+  local previous_generation="$1" timeout_seconds="${2:-60}" label="${3:-network_stopped}"
   local deadline=$((SECONDS + timeout_seconds)) snapshot reason generation
   while [ "$SECONDS" -lt "$deadline" ]; do
     snapshot=$(network_snapshot) || return 1
     reason=$(network_retirement_reason "$snapshot")
     generation=$(network_retirement_generation "$snapshot")
-    if [ "$reason" = NETWORK ] && [ "$generation" = "$previous_generation" ]; then
+    if [ "$reason" = STOP ] && [ "$generation" = "$previous_generation" ]; then
       network_sample "$label" >/dev/null || return 1
       return 0
     fi
     sleep 1
   done
-  echo "A1 network loss did not retire the expected generation with NETWORK reason: previous=$previous_generation snapshot=$snapshot" >&2
+  echo "A1 network loss did not stop the expected child generation: previous=$previous_generation expected_reason=STOP snapshot=$snapshot" >&2
   return 1
 }
 
@@ -696,7 +698,7 @@ run_airplane_outage() {
     return 1
   fi
   network_sample "${label}_network_lost" >/dev/null || return 1
-  wait_network_retired "$before_generation" 60 "${label}_child_retired" || return 1
+  wait_network_stopped "$before_generation" 60 "${label}_child_retired" || return 1
   if payload_ok; then
     echo "A1 SOCKS5 payload remained available during airplane-mode outage $label" >&2
     return 1
@@ -1208,19 +1210,19 @@ if [ "$BASE_KIND" = wifi ]; then
   case "$NETWORK_KIND" in
     cellular)
       CELLULAR_AVAILABLE=1
-      wait_network_retired "$BASE_GENERATION" 60 "wifi_to_cellular_child_retired" || exit 1
+      wait_network_stopped "$BASE_GENERATION" 60 "wifi_to_cellular_child_retired" || exit 1
       wait_payload_after_network "wifi_to_cellular_payload" "$BASE_ATTEMPTS" 120 || exit 1
       CELL_SNAPSHOT=$(network_snapshot) || exit 1
       CELL_ATTEMPTS=$(network_attempts "$CELL_SNAPSHOT")
       CELL_GENERATION=$(network_generation "$CELL_SNAPSHOT")
       adb shell svc wifi enable >/dev/null || exit 1
       wait_network_kind wifi 120 "cellular_to_wifi_network" || exit 1
-      wait_network_retired "$CELL_GENERATION" 60 "cellular_to_wifi_child_retired" || exit 1
+      wait_network_stopped "$CELL_GENERATION" 60 "cellular_to_wifi_child_retired" || exit 1
       wait_payload_after_network "cellular_to_wifi_payload" "$CELL_ATTEMPTS" 120 || exit 1
       ;;
     none)
       network_sample "wifi_network_lost_no_cellular" >/dev/null || exit 1
-      wait_network_retired "$BASE_GENERATION" 60 "wifi_child_retired_no_cellular" || exit 1
+      wait_network_stopped "$BASE_GENERATION" 60 "wifi_child_retired_no_cellular" || exit 1
       if payload_ok; then
         echo 'A1 SOCKS5 payload remained available after Wi-Fi loss without cellular fallback' >&2
         exit 1
@@ -1257,7 +1259,7 @@ if [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = cellular ]; then
     exit 1
   fi
   wait_network_kind none 60 "cellular_data_disabled" || exit 1
-  wait_network_retired "$CELL_GENERATION" 60 "cellular_child_retired" || exit 1
+  wait_network_stopped "$CELL_GENERATION" 60 "cellular_child_retired" || exit 1
   if payload_ok; then
     echo 'A1 SOCKS5 payload remained available after mobile data was disabled' >&2
     exit 1
