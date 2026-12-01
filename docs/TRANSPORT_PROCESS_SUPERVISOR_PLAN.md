@@ -691,7 +691,7 @@ Per-API raw evidence:
 | --- | --- | --- |
 | 0 | Record the actual 3346268 CI evidence and correct the RSS/API attribution in this plan | PASS — this update |
 | 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | PASS — corrected 100-cycle run #411 (46636211921); both APIs passed the plateau gate; residual PSS observations recorded below |
-| 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | IN PROGRESS — implementation committed in `072b8696`; A1 run #415 (`46646671043`) is testing API 30 and 34; acceptance pending |
+| 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | IN PROGRESS — first executable attempt, A1 run #416 (`46647978071`), failed in the harness before `force-idle`; process-lifetime/timeout correction committed in `11d197a1`, `e67db9f9`, `70079788`; rerun pending |
 | 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | NOT IMPLEMENTED |
 | 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | NOT IMPLEMENTED |
 | 3 | Run a multi-hour unattended soak, targeting 24 hours, with scheduled blackhole, network changes, Doze and SIGKILL plus resource/time-series collection | NOT RUN |
@@ -715,9 +715,17 @@ Per-API raw evidence:
 - Do not claim uninterrupted SSH operation while Android has suspended CPU execution. The required behavior is automatic recovery after execution/network availability returns, without opening the UI or pressing Connect.
 
 **Current Doze/App Standby test implementation**
-- The disposable A1 emulator script runs this after instrumentation and explicit Disconnect/Connect tests have exited; it does not launch an Activity or invoke Connect to recover.
-- It records the original parent/child PIDs, forces deep idle and App Standby, verifies both states, holds them for 60 seconds, then unforces/clears them and requires a real SOCKS CONNECT plus HTTP payload within 120 seconds. Parent identity must remain unchanged; child PID is recorded before/after.
-- The shell EXIT trap also clears both forced states, including on early failure. The first CI run that attempted this test had a shell syntax error before emulator execution and is diagnostic only; corrected run #415 is the acceptance run.
+- The disposable A1 emulator script keeps the a1_3b_packageReplaceNeverOverridesExplicitDisconnect instrumentation method blocked on its host-controlled release marker while the host drives Doze. The instrumentation runner must not exit first: run #416 showed that finishing instrumentation can terminate the target app process and foreground service before the host can test Doze.
+- Once the test has explicitly reconnected and the host has verified a real SOCKS5 HTTP payload, the host captures fresh parent/child PIDs and establishes a new parent-PID baseline for this phase. This avoids reusing the pre-instrumentation churn PID.
+- It forces deep idle and App Standby, verifies both states, holds them for 60 seconds, then unforces/clears them and requires a real SOCKS CONNECT plus HTTP payload within 120 seconds. No Activity is launched and no Connect command is sent during recovery.
+- The instrumentation-side release wait is 300 seconds and the host-side test timeout is 360 seconds, covering the bounded Doze entry, hold, state restoration and recovery windows. The shell EXIT trap clears both forced states, including on early failure.
+- A1 run #416 (46647978071) passed the Android build, enrollment, update, explicit Disconnect/Connect, all 25 child-replacement cycles, blackhole recovery, RC3 capacity and both R14 half-close directions on API 30 and 34. It failed immediately after the Disconnect/Connect test, before any force-idle or set-inactive command: the host expected the target process to survive after releasing the instrumentation test. This is a test-harness lifecycle error, not a failed Doze recovery assertion. The process-lifetime and timeout correction is now committed; the next CI run is the actual Doze acceptance attempt.
+
+**A1 run #416 — 25-cycle resource evidence (not a 100-cycle plateau test)**
+- API 30: parent RSS 129,236 → 130,156 KiB (high-water 131,980 KiB); parent threads 23 → 23 (max 24); parent FDs 56 → 56. Child threads 35 → 30 and FDs stayed at 53.
+- API 34: parent RSS 115,696 → 117,492 KiB (high-water 118,368 KiB); parent threads 23 → 23 (max 24); parent FDs 78 → 78. Child threads 34 → 30 and FDs 74 → 75.
+- All 25 child replacements recovered: 12–14 seconds on API 30 and 13–14 seconds on API 34. The blackholed original child retired after 46 seconds; payload recovered 12 seconds after unblocking on API 30 and 11 seconds on API 34.
+- These 25-cycle RSS changes are observations only; they do not establish a leak or a plateau. The separate corrected 100-cycle acceptance remains the relevant plateau evidence. Raw evidence: [API 30 artifacts](https://github.com/burbilog/android-as-proxy-2/actions/runs/46647978071/artifacts/15489627701) · [API 34 artifacts](https://github.com/burbilog/android-as-proxy-2/actions/runs/46647978071/artifacts/15488863435).
 
 **Network loss and transitions**
 - Exercise available emulator Wi-Fi/mobile paths and airplane-mode transitions, while recording the actual active network/capabilities rather than assuming that a toggle changed the route.
