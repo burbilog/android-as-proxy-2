@@ -585,7 +585,7 @@ PY
 }
 
 network_sample() {
-  local label="$1" snapshot parent child parent_metrics child_metrics listener ssh_tcp
+  local label="$1" snapshot parent child parent_metrics child_metrics listener ssh_tcp server_processes
   snapshot=$(network_snapshot) || return 1
   parent=$(process_pid "$PKG") || return 1
   single_pid "$parent" || {
@@ -612,7 +612,8 @@ network_sample() {
   # of the Android PID; an exited child does not prove its peer has exited.
   listener=$(sudo ss -H -ltnp "sport = :$PORT") || return 1
   ssh_tcp=$(sudo ss -H -tnopi "sport = :22224") || return 1
-  python3 - "$snapshot" "$label" "$parent" "$parent_metrics" "$child" "$child_metrics" "$listener" "$ssh_tcp" >> "$NETWORK_FILE" <<'PY'
+  server_processes=$(sudo ps -eo pid,ppid,stat,etime,args | grep '[s]shd') || return 1
+  python3 - "$snapshot" "$label" "$parent" "$parent_metrics" "$child" "$child_metrics" "$listener" "$ssh_tcp" "$server_processes" >> "$NETWORK_FILE" <<'PY'
 import json, sys
 item = json.loads(sys.argv[1])
 item["host_label"] = sys.argv[2]
@@ -622,6 +623,7 @@ item["child_pid"] = int(sys.argv[5]) if sys.argv[5] else None
 item["child_rss_threads_fds"] = sys.argv[6]
 item["server_reverse_listener"] = sys.argv[7]
 item["server_ssh_tcp"] = sys.argv[8]
+item["server_sshd_processes"] = sys.argv[9]
 print(json.dumps(item, sort_keys=True, separators=(",", ":")))
 PY
   printf '%s' "$snapshot"
@@ -689,11 +691,42 @@ wait_payload_after_network() {
   echo "A1 network payload recovery timed out label=$label attempts_before=$before_attempts snapshot=$snapshot" >&2
   sudo ss -H -ltnp "sport = :$PORT" >&2 || true
   sudo ss -H -tnopi "sport = :22224" >&2 || true
-  # Only fixed, non-credential OpenSSH failure messages from the disposable
-  # fixture; these logs supplement evidence and are never a test oracle.
+  sudo ps -eo pid,ppid,stat,etime,args | grep '[s]shd' >&2 || true
+  # Disposable OpenSSH DEBUG3 output shows whether ClientAlive probes were
+  # sent, answered, and timed out. It is diagnostic only, never a state oracle.
   sudo journalctl -u ssh --since '5 minutes ago' --no-pager -o cat |
-    grep -Ei 'address already in use|cannot listen to port|remote port forwarding failed|timeout, client not responding' >&2 || true
+    grep -Ei 'client_alive|client alive|keepalive|timeout|disconnect|forward|listener|connection' |
+    tail -n 100 >&2 || true
   fault_evidence >&2 || true
+
+  # Diagnostic control: explicitly retire ONLY this disposable fixture's
+  # approved SSH session through aap2ctl's pidfd-validated restart. This is
+  # deliberately after the automatic-recovery deadline and cannot turn the
+  # handover test green. It tells us whether freeing the stale server owner
+  # lets the Android supervisor's next ordinary retry recover by itself.
+  local restart_output restart_deadline restart_attempts
+  restart_output=$(sudo "$SERVER/aap2ctl" restart "$ID" --confirm --json 2>&1) || {
+    echo "A1 DIAGNOSTIC: aap2ctl restart refused/failed: $restart_output" >&2
+    return 1
+  }
+  echo "A1 DIAGNOSTIC: server-side session restart: $restart_output"
+  sudo ss -H -ltnp "sport = :$PORT" >&2 || true
+  restart_deadline=$((SECONDS + 100))
+  while [ "$SECONDS" -lt "$restart_deadline" ]; do
+    if payload_ok; then
+      snapshot=$(network_sample "${label}_after_server_restart") || return 1
+      restart_attempts=$(network_attempts "$snapshot")
+      if [ "$restart_attempts" -gt "$before_attempts" ]; then
+        echo "A1 DIAGNOSTIC: payload recovered after explicit server-side restart; attempts=$before_attempts->$restart_attempts"
+        break
+      fi
+    fi
+    sleep 1
+  done
+  if [ "$SECONDS" -ge "$restart_deadline" ]; then
+    echo "A1 DIAGNOSTIC: payload did not recover within 100s after explicit server-side restart" >&2
+  fi
+  # Keep the original automatic-recovery failure visible to CI.
   return 1
 }
 
