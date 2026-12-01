@@ -91,10 +91,10 @@ class TargetTests(unittest.TestCase):
         class ResetAfterConnect:
             def __init__(self):
                 self.replies = [
-                    b"\\x05\\x00",
-                    b"\\x05\\x00\\x00\\x01",
-                    b"\\x7f\\x00\\x00\\x01",
-                    b"\\x00\\x00",
+                    b"\x05\x00",
+                    b"\x05\x00\x00\x01",
+                    b"\x7f\x00\x00\x01",
+                    b"\x00\x00",
                 ]
 
             def __enter__(self):
