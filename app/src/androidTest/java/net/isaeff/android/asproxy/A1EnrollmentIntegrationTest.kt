@@ -709,7 +709,7 @@ class A1EnrollmentIntegrationTest {
                 .put("process_completed", diagnostics.process.completed)
                 .put("process_rejected", diagnostics.process.rejected)
                 .toString()
-            networkHistory.appendText(encoded + "\\n", Charsets.UTF_8)
+            networkHistory.appendText(encoded + "\n", Charsets.UTF_8)
             networkTemporary.writeText(encoded, Charsets.UTF_8)
             java.nio.file.Files.move(
                 networkTemporary.toPath(), networkCurrent.toPath(),
