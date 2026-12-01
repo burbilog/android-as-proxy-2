@@ -14,7 +14,6 @@ PKG=net.isaeff.android.asproxy2
 RUNNER="${PKG}.test/androidx.test.runner.AndroidJUnitRunner"
 TEST=net.isaeff.android.asproxy.A1EnrollmentIntegrationTest
 TRANSPORT_TEST=net.isaeff.android.asproxy.TransportProcessBoundaryTest
-NETWORK_TEST=net.isaeff.android.asproxy.A1NetworkStateProbeTest
 STATE=/tmp/aap2-a1-ci
 
 sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" init
@@ -1008,7 +1007,7 @@ wait "$TEST_PID"
 # A fake direct receiver callback exercises the negative guard: a manual
 # Disconnect must survive any later MY_PACKAGE_REPLACED broadcast.
 # This test explicitly reconnects at the end for the subsequent boot gate.
-run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" 360 &
+run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" 3600 &
 TEST_PID=$!
 # Wait for the test to actually stop and reconnect the service before curl.
 # Without this handshake, the host could curl through the OLD listener
@@ -1142,22 +1141,18 @@ assert_parent_unchanged || doze_fail 'A1 app process changed after Doze recovery
 echo "A1 PASS: Doze/App Standby recovery_seconds=$((SECONDS - STARTED)) payload_during_idle=$IDLE_PAYLOAD child=$DOZE_CHILD->$DOZE_CHILD_AFTER"
 
 adb shell -T "run-as $PKG touch files/a1-ci-release-disconnect-test"
-wait "$TEST_PID"
 
-# Keep instrumentation alive while the host changes Android's actual default
-# network. Snapshots come from ConnectivityManager and LiveTransportDiagnostics,
-# not from parsing logcat or assuming that a radio toggle changed the route.
+# The same a1_3b instrumentation method now records structured network
+# snapshots; do not finish it or Android may terminate the app/FGS process.
 restore_network_state
-run_test a1_4_networkStateSnapshotsUntilReleased "$NETWORK_TEST" 3600 &
-NETWORK_TEST_PID=$!
 NETWORK_READY=0
 for i in $(seq 1 120); do
   if adb shell -T "run-as $PKG test -f files/a1-ci-network-monitor-ready" >/dev/null 2>&1; then
     NETWORK_READY=1
     break
   fi
-  if ! kill -0 "$NETWORK_TEST_PID" 2>/dev/null; then
-    echo 'A1 network snapshot instrumentation exited before readiness' >&2
+  if ! kill -0 "$TEST_PID" 2>/dev/null; then
+    echo 'A1 network snapshot monitor exited before readiness' >&2
     exit 1
   fi
   sleep 1
