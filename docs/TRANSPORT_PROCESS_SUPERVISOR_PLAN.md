@@ -494,40 +494,43 @@ Do not disturb an enrolled production phone. Use disposable test enrollment, ser
 
 Exit gate: repeated failure cycles recover without resource growth; the parent remains responsive; the old child is confirmed dead before replacement; and end-to-end SOCKS CONNECT/payload succeeds after recovery.
 
-#### Phase 5 CI evidence — process churn passes, R14 remains open (2026-12-01)
+#### Phase 5 CI evidence — process churn and R14 pass (2026-12-01)
 
-At commit `0510272f9a9272f3298b65e9b7a70359d1abdf54`, [A1 E2E run 46539079299](https://github.com/burbilog/android-as-proxy-2/actions/runs/46539079299) completed all six workflows successfully. Both Android API 30 and API 34 jobs passed 25/25 live child SIGKILL/replacement cycles. Recovery was consistently 12–14 seconds after the initial backoff reset.
+At commit `a23f5cc13cca4ed2fa87086ab81b4ec591d35334`, all six GitHub Actions workflows passed: [Android build 46595934002](https://github.com/burbilog/android-as-proxy-2/actions/runs/46595934002), [A1 real Android/OpenSSH E2E 46595934105](https://github.com/burbilog/android-as-proxy-2/actions/runs/46595934105), S1 doctor/integration and S2 enrollment/approval-revoke. The Android build executed both `:app:compileJschPatch` and `:app:patchedJschJar`, plus GitHub/F-Droid assembly and unit tests.
+
+Both Android API 30 and API 34 passed the complete A1 scenario, including the strict R14 test. Both half-close directions passed through the actual Android JSch reverse-forward channel, SOCKS5 relay and controlled target:
+- client-first: target received the full request after EOF, sent the 4096-byte response, and the remote client received it before EOF;
+- target-first: remote client received target EOF, then sent the remaining payload; the target verified the complete payload.
+- target-side evidence was required and present for both modes.
 
 | Metric | API 30 | API 34 |
 | --- | ---: | ---: |
-| Parent threads, baseline → max | 23 → 24 | 23 → 24 |
+| Child replacement cycles | 25/25 | 25/25 |
+| Recovery per SIGKILL cycle | 12–13 s | 12–13 s |
+| Parent threads, baseline → max | 23 → 24 | 23 → 23 |
 | Parent FDs, baseline → max | 56 → 56 | 79 → 79 |
-| Child threads, baseline → max | 36 → 36 | 36 → 36 |
+| Child threads, baseline → max | 35 → 35 | 34 → 34 |
 | Child FDs, baseline → max | 53 → 53 | 75 → 75 |
-| Parent RSS, baseline → max | 113,752 → 121,516 KiB | 109,192 → 110,720 KiB |
-| Child RSS, baseline → max | 112,724 → 113,140 KiB | 108,180 → 108,180 KiB |
+| Parent RSS, baseline → max | 113,464 → 120,928 KiB | 108,760 → 110,812 KiB |
+| Child RSS, baseline → max | 113,072 → 113,176 KiB | 106,188 → 106,964 KiB |
 
-RSS is observational, not a hard budget. The conservative thread/FD high-water tripwires passed.
+RSS is observational, not a hard budget. Thread and FD high-water tripwires passed on both APIs.
 
 Also passed on both APIs:
-- original child retired during a TCP blackhole in 46 seconds; after the blackhole was lifted, SOCKS payload recovered in 11 seconds;
-- the mixed workload restored all 64 greeting and 64 relay slots;
-- signed in-place update preserved Keystore identity, pinned host key and live SOCKS;
-- Direct Boot used the existing Keystore identity before first unlock.
+- old child retired during a TCP blackhole in 46 seconds; after connectivity returned, SOCKS payload recovered in 11 seconds;
+- mixed workload restored all 64 greeting and 64 relay slots;
+- signed in-place APK update preserved Keystore identity, pinned host key and live SOCKS;
+- explicit Disconnect suppressed update auto-restart; explicit Connect resumed;
+- Direct Boot used the existing Keystore identity before first unlock;
+- server-side revoke terminated the Android reverse SOCKS listener.
 
-**R14 did not pass and is not waived by the green workflow.** Client-first half-close returned EOF to the client instead of the expected 4096-byte response on both APIs, although the controlled target verified the complete request and sent its response. Target-first failed on API 30 with `Transport endpoint is not connected`; API 34 passed. This localizes the observed defect to the JSch reverse-forward channel after target-side delivery, rather than to the Android SOCKS target connection.
+The patch CI exposed and fixed two implementation/test issues before this green run:
+- A SOCKS connection rejected at admission may be closed while `Socket.connect()` is still in progress. The factory now detects this race and the test accepts either a thrown connect failure or an already-closed returned socket, while checking registry accounting.
+- The first owner-close callback aborted JSch immediately after every SOCKS handler completion, discarding graceful replies such as `05 FF`. The callback is now restricted to forced timeout/error/shutdown paths; normal EOF, negotiation completion and DNS/CONNECT failure replies drain through JSch first. A dedicated regression test covers unsupported-auth response delivery.
 
-Source inspection confirms that the pinned JSch 2.28.8 `ChannelForwardedTCPIP` path closes the channel after one directional EOF, while `Channel.eof_remote()` closes the forwarded socket output stream instead of half-closing it. The same relevant behavior is present in the checked upstream master source; no directly applicable upstream fix was found in the targeted issue/PR search.
+The JSch channel wait after local EOF has a monotonic 180-second **idle** bound, refreshed only after reverse-direction channel payload is delivered. This matches the SOCKS half-close idle policy without imposing an absolute duration on long active transfers. See [JSCH_2.28.8_AAP2_PATCH.md](JSCH_2.28.8_AAP2_PATCH.md).
 
-A narrow AAP2-local replacement for `ChannelForwardedTCPIP` is now being validated. It preserves directional EOF, waits for the opposite direction to finish, and uses a close notification from the SOCKS connection owner to ensure that timed-out or retired connections do not leave a JSch channel behind. See [JSCH_2.28.8_AAP2_PATCH.md](JSCH_2.28.8_AAP2_PATCH.md). The R14 CI check has been changed from a warning to a strict gate.
-
-The first patch CI run at commit `0da34986326cf3d5d0640e46cfeffe2f6262a005` did not pass. The Android unit-test failure was in the new admission-rejection test: the production socket may be closed by the accept thread while `Socket.connect()` is still in progress, correctly causing the factory to throw rather than return a retired socket. The test now accepts both legal race outcomes and verifies that only the originally admitted socket remains tracked.
-
-The API 30 E2E workload also failed before reaching R14. The seeded `invalid` SOCKS-auth-method operation received EOF instead of the required `05 FF` reply. This exposed a real bug in the first owner-close callback: it closed the JSch-side socket immediately after every SOCKS handler finished, discarding graceful protocol replies before the JSch reader could forward them. The callback is now limited to forced timeout/error/shutdown paths; normal EOF, negotiation completion, and DNS/CONNECT failure replies are allowed to drain. A dedicated regression test verifies the unsupported-method response through the tracked forwarded socket. A further monotonic 180-second idle bound prevents a JSch channel from waiting forever if the opposite EOF never arrives; successfully delivered reverse-direction SSH payload refreshes the timer so long active transfers are not cut off. See [JSCH_2.28.8_AAP2_PATCH.md](JSCH_2.28.8_AAP2_PATCH.md).
-
-These fixes are committed and a fresh CI run is in progress; no successful result is claimed yet.
-
-Still outstanding: strict R14 on both API 30/34, 100 replacement cycles on explicit workflow dispatch, a multi-hour/24-hour unattended soak, and physical TC21 / Cruise2 acceptance. Emulator evidence does not replace physical-device acceptance.
+This is emulator evidence, not physical-device acceptance. Still outstanding: the explicit 100-cycle workflow-dispatch run, multi-hour/24-hour unattended soak, and physical TC21 / Cruise2 acceptance. PR #60 remains Draft; no release is authorized by this evidence.
 
 ## 5. Security and compatibility invariants
 
