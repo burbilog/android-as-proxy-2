@@ -1,4 +1,6 @@
 import java.util.Properties
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.jvm.tasks.Jar
 
 plugins {
     alias(libs.plugins.android.application)
@@ -21,6 +23,34 @@ val aap2VersionCode = aap2VersionCodeOverride?.toIntOrNull() ?: publishedCode
 require(aap2VersionCode > 0) { "AAP2_VERSION_CODE must be a positive integer" }
 val aap2VersionName = System.getenv("AAP2_VERSION_NAME") ?: publishedName
 require(aap2VersionName.isNotBlank()) { "AAP2_VERSION_NAME must not be blank" }
+
+// AAP2 carries a narrowly scoped patch for reverse-forwarded TCP half-close.
+// Compile only the replacement class against the pinned upstream JSch artifact,
+// then package it with the untouched upstream classes. This keeps the patch
+// source auditable and avoids shipping duplicate classes or a binary fork.
+val jschOriginal = configurations.create("jschOriginal") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+}
+val compileJschPatch = tasks.register<JavaCompile>("compileJschPatch") {
+    source(fileTree("src/jschPatch/java") { include("**/*.java") })
+    classpath = jschOriginal
+    destinationDirectory.set(layout.buildDirectory.dir("classes/jschPatch"))
+    options.release.set(11)
+    options.encoding = "UTF-8"
+}
+val patchedJschJar = tasks.register<Jar>("patchedJschJar") {
+    dependsOn(compileJschPatch)
+    archiveFileName.set("jsch-2.28.8-aap2.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("libs"))
+    from({ zipTree(jschOriginal.singleFile) }) {
+        exclude("com/jcraft/jsch/ChannelForwardedTCPIP*.class")
+        exclude("META-INF/*.SF", "META-INF/*.RSA", "META-INF/*.DSA", "META-INF/*.EC")
+    }
+    from(compileJschPatch.flatMap { it.destinationDirectory })
+    manifest.attributes["Implementation-Version"] = "2.28.8-aap2"
+}
 
 android {
     namespace = "net.isaeff.android.asproxy"
@@ -72,7 +102,8 @@ android {
 }
 
 dependencies {
-    implementation(libs.jsch)
+    add(jschOriginal.name, libs.jsch)
+    implementation(files(patchedJschJar.flatMap { it.archiveFile }))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
