@@ -621,12 +621,13 @@ class A1EnrollmentIntegrationTest {
         val ready = File(context.filesDir, "a1-ci-manual-reconnect-ready")
         ready.delete()
         check(ready.createNewFile())
-        // Do not finish instrumentation until the CI host has tested real
-        // HTTP over the restarted -R/SOCKS5. Finishing instrumentation may
-        // terminate its target process and cause a false network failure.
+        // Keep the app process and foreground supervisor alive while the CI
+        // host verifies real SOCKS5 traffic and drives Doze/App Standby. If
+        // instrumentation exits first, Android may terminate the target app
+        // process and foreground service before the host can test recovery.
         val release = File(context.filesDir, "a1-ci-release-disconnect-test")
         release.delete()
-        withTimeout(90_000) {
+        withTimeout(300_000) {
             while (!release.exists()) delay(250)
         }
         release.delete()
