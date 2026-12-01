@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+  <defs>
+    <marker id="arrow-purple" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12 Z" fill="#7656D6"/>
+    </marker>
+    <marker id="arrow-teal" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12 Z" fill="#0F8B8D"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12 Z" fill="#2878C8"/>
+    </marker>
+    <marker id="arrow-green" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+      <path d="M0,0 L12,6 L0,12 Z" fill="#26966D"/>
+    </marker>
+    <style>
+      text { font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; fill: #172033; }
+      .eyebrow { font-size: 19px; font-weight: 750; letter-spacing: 2.2px; }
+      .zone-sub { font-size: 18px; fill: #667085; }
+      .card-title { font-size: 27px; font-weight: 750; }
+      .card-sub { font-size: 20px; fill: #536078; }
+      .small { font-size: 17px; fill: #536078; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 20px; font-weight: 650; fill: #26334A; }
+      .step { font-size: 17px; font-weight: 800; fill: #FFFFFF; text-anchor: middle; dominant-baseline: middle; }
+      .connector-label { font-size: 18px; font-weight: 750; }
+      .footer { font-size: 21px; font-weight: 650; fill: #FFFFFF; }
+      .footer-secondary { font-size: 20px; fill: #D6DFEC; }
+      .footer-meta { font-size: 16px; font-weight: 650; fill: #B8C8DF; }
+      .muted { fill: #667085; }
+    </style>
+  </defs>
+
+  <rect width="1920" height="1080" fill="#F5F7FB"/>
+
+  <!-- Header -->
+  <text x="72" y="86" font-size="46" font-weight="800" letter-spacing="-1.2">AAP2 — Android as the Internet exit</text>
+  <text x="74" y="130" font-size="23" fill="#596579">Two independent connections meet on a transit VM. The Android phone makes the final connection.</text>
+
+  <!-- Country zones -->
+  <rect x="55" y="190" width="430" height="680" rx="28" fill="#FFF4F3" stroke="#F1C8C4" stroke-width="2"/>
+  <rect x="550" y="190" width="770" height="680" rx="28" fill="#F0F5FF" stroke="#C8D8F4" stroke-width="2"/>
+  <rect x="1385" y="190" width="480" height="680" rx="28" fill="#EFFAF5" stroke="#BFE6D3" stroke-width="2"/>
+
+  <!-- Zone headings -->
+  <text class="eyebrow" x="88" y="245" fill="#A14C4A">COUNTRY WITH CENSORSHIP</text>
+  <text class="zone-sub" x="88" y="278">User's location</text>
+
+  <text class="eyebrow" x="585" y="245" fill="#4266A5">TRANSIT COUNTRY</text>
+  <text class="zone-sub" x="585" y="278">VM — relay only, not the Internet exit</text>
+
+  <text class="eyebrow" x="1420" y="245" fill="#287A59">DESIRED EXIT COUNTRY</text>
+  <text class="zone-sub" x="1420" y="278">Android device's location</text>
+
+  <!-- User device card -->
+  <rect x="88" y="335" width="364" height="430" rx="22" fill="#FFFFFF" stroke="#E8B9B4" stroke-width="2"/>
+  <!-- Laptop icon -->
+  <rect x="218" y="375" width="104" height="68" rx="7" fill="#F8E7E5" stroke="#A85D58" stroke-width="4"/>
+  <path d="M205 452 H335 L347 465 H193 Z" fill="#F8E7E5" stroke="#A85D58" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M235 390 H305" stroke="#D29B96" stroke-width="4" stroke-linecap="round"/>
+  <path d="M235 405 H292" stroke="#D29B96" stroke-width="4" stroke-linecap="round"/>
+  <text x="270" y="512" text-anchor="middle" class="card-title">Laptop / browser</text>
+  <text x="270" y="548" text-anchor="middle" class="card-sub">Applications use the local proxy</text>
+  <rect x="122" y="570" width="296" height="62" rx="12" fill="#FFF4F3" stroke="#F1D3D0"/>
+  <text x="270" y="596" text-anchor="middle" class="small">Local SOCKS5 endpoint</text>
+  <text x="270" y="620" text-anchor="middle" class="mono">127.0.0.1:11010</text>
+  <line x1="122" y1="653" x2="418" y2="653" stroke="#E9D4D2" stroke-width="2"/>
+  <text x="270" y="692" text-anchor="middle" font-size="23" font-weight="750" fill="#7656D6">Hysteria 2 client</text>
+  <text x="270" y="724" text-anchor="middle" class="small">TCP forwarding over encrypted QUIC / UDP</text>
+  <text x="270" y="746" text-anchor="middle" font-size="14" fill="#667085">Other relays need equivalent TCP forwarding</text>
+
+  <!-- Transit VM: Hysteria server -->
+  <rect x="610" y="335" width="650" height="165" rx="20" fill="#FFFFFF" stroke="#B8CBEA" stroke-width="2"/>
+  <rect x="635" y="359" width="52" height="52" rx="13" fill="#EEEAFE"/>
+  <path d="M648 385 C653 374 669 374 674 385 C680 397 667 404 661 397 C655 404 642 397 648 385 Z" fill="none" stroke="#7656D6" stroke-width="3"/>
+  <text x="710" y="383" class="card-title">Hysteria 2 server</text>
+  <text x="710" y="418" class="card-sub">Receives the client's encrypted QUIC / UDP connection</text>
+  <text x="710" y="458" class="small">Forwards the incoming TCP stream to the AAP2 port below</text>
+
+  <!-- Transit VM: OpenSSH and reverse listener -->
+  <rect x="610" y="605" width="650" height="190" rx="20" fill="#FFFFFF" stroke="#B8CBEA" stroke-width="2"/>
+  <rect x="635" y="630" width="54" height="54" rx="12" fill="#E7F0FF"/>
+  <rect x="646" y="642" width="32" height="9" rx="3" fill="#4774B8"/>
+  <rect x="646" y="657" width="32" height="9" rx="3" fill="#4774B8"/>
+  <rect x="646" y="672" width="32" height="5" rx="2" fill="#4774B8"/>
+  <text x="710" y="650" class="card-title">OpenSSH sshd :22</text>
+  <text x="710" y="682" class="card-sub">Phone connects here; sshd creates its restricted reverse port</text>
+  <line x1="635" y1="704" x2="1235" y2="704" stroke="#DCE5F3" stroke-width="2"/>
+  <text x="635" y="744" font-size="22" font-weight="750" fill="#2878C8">AAP2 reverse SOCKS5 listener</text>
+  <text x="635" y="775" class="mono">127.0.0.1:11010</text>
+  <rect x="1010" y="730" width="220" height="42" rx="10" fill="#EAF2FF"/>
+  <text x="1120" y="757" text-anchor="middle" font-size="16" font-weight="750" fill="#4266A5">LOOPBACK ONLY</text>
+
+  <!-- Android device card -->
+  <rect x="1420" y="335" width="410" height="365" rx="22" fill="#FFFFFF" stroke="#B9DEC9" stroke-width="2"/>
+  <!-- Phone icon -->
+  <rect x="1584" y="365" width="82" height="128" rx="15" fill="#E6F6EE" stroke="#27845F" stroke-width="4"/>
+  <line x1="1607" y1="380" x2="1643" y2="380" stroke="#78B99A" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="1625" cy="477" r="5" fill="#78B99A"/>
+  <text x="1625" y="532" text-anchor="middle" class="card-title">Android phone · AAP2</text>
+  <text x="1625" y="570" text-anchor="middle" class="card-sub">On-device SOCKS5 server</text>
+  <rect x="1455" y="592" width="340" height="78" rx="13" fill="#EFFAF5" stroke="#D0EBDD"/>
+  <text x="1625" y="622" text-anchor="middle" class="small">Uses the phone's Wi-Fi or mobile data</text>
+  <text x="1625" y="649" text-anchor="middle" class="small">SOCKS5h: DNS is resolved on the phone</text>
+
+  <!-- Destination card -->
+  <rect x="1420" y="755" width="410" height="80" rx="18" fill="#DFF4E9" stroke="#A8D9BF" stroke-width="2"/>
+  <circle cx="1470" cy="795" r="23" fill="none" stroke="#27845F" stroke-width="3"/>
+  <path d="M1447 795 H1493 M1470 772 C1457 785 1457 805 1470 818 M1470 772 C1483 785 1483 805 1470 818" fill="none" stroke="#27845F" stroke-width="2.5"/>
+  <text x="1510" y="788" font-size="22" font-weight="750" fill="#216B4D">Destination website</text>
+  <text x="1510" y="816" font-size="17" fill="#39775D">Sees the Android phone's public IP</text>
+
+  <!-- Flow: client to Hysteria server -->
+  <path d="M452 485 C510 485 548 420 610 420" fill="none" stroke="#7656D6" stroke-width="6" marker-end="url(#arrow-purple)" stroke-linecap="round"/>
+  <rect x="455" y="365" width="175" height="54" rx="12" fill="#F0EBFF" stroke="#D7CCFF"/>
+  <circle cx="473" cy="392" r="13" fill="#7656D6"/>
+  <text x="473" y="392" class="step">2</text>
+  <text x="494" y="388" class="connector-label" fill="#5E46B1">Hysteria 2</text>
+  <text x="494" y="408" font-size="15" fill="#6C5AB2">QUIC / UDP</text>
+
+  <!-- Flow: Hysteria server to reverse listener -->
+  <path d="M935 500 L935 605" fill="none" stroke="#7656D6" stroke-width="5" marker-end="url(#arrow-purple)" stroke-linecap="round"/>
+  <rect x="955" y="520" width="235" height="58" rx="12" fill="#F0EBFF" stroke="#D7CCFF"/>
+  <circle cx="978" cy="549" r="13" fill="#7656D6"/>
+  <text x="978" y="549" class="step">3</text>
+  <text x="1090" y="544" text-anchor="middle" font-size="17" font-weight="750" fill="#5E46B1">TCP forwarding</text>
+  <text x="1090" y="565" text-anchor="middle" font-size="15" fill="#6C5AB2">to 127.0.0.1:11010</text>
+
+  <!-- Flow: Android initiates SSH to VM -->
+  <path d="M1420 445 C1365 445 1335 540 1260 640" fill="none" stroke="#0F8B8D" stroke-width="5" stroke-dasharray="12 10" marker-end="url(#arrow-teal)" stroke-linecap="round"/>
+  <rect x="1230" y="490" width="205" height="58" rx="12" fill="#E5F7F5" stroke="#B6E7E2"/>
+  <circle cx="1250" cy="519" r="13" fill="#0F8B8D"/>
+  <text x="1250" y="519" class="step">1</text>
+  <text x="1272" y="515" font-size="17" font-weight="750" fill="#087477">Outbound SSH</text>
+  <text x="1272" y="536" font-size="15" fill="#277D7D">phone → VM :22</text>
+
+  <!-- Flow: SOCKS5 traffic over reverse SSH -->
+  <path d="M1260 735 C1320 735 1350 680 1420 640" fill="none" stroke="#2878C8" stroke-width="6" marker-end="url(#arrow-blue)" stroke-linecap="round"/>
+  <rect x="1220" y="755" width="220" height="58" rx="12" fill="#EAF2FF" stroke="#C8DAF8"/>
+  <circle cx="1240" cy="784" r="13" fill="#2878C8"/>
+  <text x="1240" y="784" class="step">4</text>
+  <text x="1262" y="780" font-size="16" font-weight="750" fill="#245F9E">SOCKS5 traffic</text>
+  <text x="1262" y="801" font-size="14" fill="#426F9E">over reverse SSH</text>
+
+  <!-- Flow: Android to destination -->
+  <path d="M1625 700 L1625 755" fill="none" stroke="#26966D" stroke-width="6" marker-end="url(#arrow-green)" stroke-linecap="round"/>
+  <circle cx="1663" cy="726" r="14" fill="#26966D"/>
+  <text x="1663" y="726" class="step">5</text>
+
+  <!-- Key explanatory note -->
+  <rect x="55" y="900" width="1810" height="105" rx="22" fill="#17243A"/>
+  <circle cx="105" cy="952" r="22" fill="#26966D"/>
+  <path d="M94 952 L102 960 L117 943" fill="none" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="145" y="944" class="footer" fill="#FFFFFF">The VM is only a relay.</text>
+  <text x="145" y="976" class="footer-secondary">The Android phone opens the destination connection, so websites see the phone's Internet IP — not the VM's IP.</text>
+  <text x="1815" y="944" text-anchor="end" class="footer-meta">AAP2</text>
+  <text x="1815" y="975" text-anchor="end" class="footer-meta">Reverse SSH · SOCKS5</text>
+</svg>
