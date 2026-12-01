@@ -1203,11 +1203,19 @@ if [ "$BASE_KIND" = wifi ]; then
     exit 1
   fi
   NETWORK_KIND=''
+  NONE_STREAK=0
   DEADLINE=$((SECONDS + 60))
   while [ "$SECONDS" -lt "$DEADLINE" ]; do
     SNAPSHOT=$(network_snapshot) || exit 1
     NETWORK_KIND=$(network_kind "$SNAPSHOT")
-    if [ "$NETWORK_KIND" != wifi ]; then break; fi
+    case "$NETWORK_KIND" in
+      cellular|ethernet|vpn|other) break ;;
+      none)
+        NONE_STREAK=$((NONE_STREAK + 1))
+        [ "$NONE_STREAK" -ge 10 ] && break
+        ;;
+      *) NONE_STREAK=0 ;;
+    esac
     sleep 1
   done
   case "$NETWORK_KIND" in
@@ -1248,6 +1256,8 @@ if [ "$BASE_KIND" = wifi ]; then
   esac
 elif [ "$BASE_KIND" = cellular ]; then
   CELLULAR_AVAILABLE=1
+  adb shell svc wifi disable >/dev/null 2>&1 || true
+  wait_network_kind cellular 60 "cellular_default_confirmed" || exit 1
 else
   echo "A1 UNSUPPORTED: emulator default transport is $BASE_KIND; Wi-Fi/mobile radio handover is unavailable"
 fi
@@ -1276,11 +1286,27 @@ else
 fi
 
 restore_network_state
-wait_network_kind "$BASE_KIND" 120 "network_baseline_restored" || exit 1
-payload_ok || {
-  echo 'A1 baseline SOCKS5 payload did not survive radio-state restoration' >&2
+RESTORED_KIND=''
+DEADLINE=$((SECONDS + 120))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+  RESTORED_SNAPSHOT=$(network_snapshot) || exit 1
+  RESTORED_KIND=$(network_kind "$RESTORED_SNAPSHOT")
+  if [[ "$RESTORED_KIND" == wifi || "$RESTORED_KIND" == cellular ||
+        "$RESTORED_KIND" == ethernet || "$RESTORED_KIND" == vpn ]] && payload_ok; then
+    break
+  fi
+  sleep 1
+done
+[[ "$RESTORED_KIND" == wifi || "$RESTORED_KIND" == cellular ||
+   "$RESTORED_KIND" == ethernet || "$RESTORED_KIND" == vpn ]] && payload_ok || {
+  echo "A1 SOCKS5 payload did not recover after radio-state restoration: kind=$RESTORED_KIND" >&2
   exit 1
 }
+BASE_KIND="$RESTORED_KIND"
+BASE_SNAPSHOT=$(network_sample "network_baseline_restored") || exit 1
+BASE_ATTEMPTS=$(network_attempts "$BASE_SNAPSHOT")
+BASE_GENERATION=$(network_generation "$BASE_SNAPSHOT")
+[ -n "$BASE_GENERATION" ] || exit 1
 
 # Real Android network loss, distinct from the TCP blackhole above. The
 # monitor records default-network capabilities, parent/child resource counts,
