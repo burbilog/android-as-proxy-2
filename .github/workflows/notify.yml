@@ -13,10 +13,9 @@ on:
       - S2 disposable real SSH approval/revoke integration
     types: [completed]
 
-# Never check out PR code or consume its artifacts in this privileged workflow.
-# The notifications environment must allow only the master branch.
-# The notification job is serialized below; skipped non-PR events must not
-# occupy the concurrency slot or replace a pending PR notification.
+# Never check out untrusted workflow code or consume its artifacts here.
+# The notification job is serialized so concurrent completion events coalesce.
+# This workflow deliberately does not listen to itself (no notification loop).
 permissions:
   actions: read
 
@@ -25,10 +24,7 @@ jobs:
     concurrency:
       group: aap2-ci-notifications-${{ github.event_name }}
       cancel-in-progress: false
-    if: >-
-      github.ref == 'refs/heads/master' &&
-      (github.event_name == 'workflow_dispatch' ||
-       github.event.workflow_run.event == 'pull_request')
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     environment: notifications
@@ -56,8 +52,11 @@ jobs:
               --header "X-GitHub-Api-Version: 2022-11-28" \
               "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs?status=$status&per_page=100")
 
+            # total_count covers results beyond the first page. Subtract this
+            # run only when it is present in the returned page.
             other_runs=$(jq --arg current "$GITHUB_RUN_ID" \
-              '[.workflow_runs[] | select((.id | tostring) != $current)] | length' \
+              '(.total_count // (.workflow_runs | length)) -
+               ([.workflow_runs[] | select((.id | tostring) == $current)] | length)' \
               <<< "$response")
 
             if (( other_runs > 0 )); then
