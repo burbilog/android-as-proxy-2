@@ -7,6 +7,8 @@ on:
       - 'app/**'
       - 'server/**'
       - 'scripts/ci-a1-*.sh'
+      - 'scripts/analyze_transport_churn.py'
+      - 'scripts/test_transport_churn.py'
       - 'scripts/rc3-chaos.py'
       - 'scripts/test_rc3_chaos.py'
       - '.github/workflows/android-a1-e2e.yml'

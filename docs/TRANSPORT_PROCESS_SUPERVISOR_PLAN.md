@@ -597,7 +597,7 @@ No PR merge, APK build publication, release, server configuration change or prod
 
 ## 9. Current reliability work and acceptance matrix (2026-12-01)
 
-This section supersedes earlier summary figures where they differ. The source of truth for the latest emulator evidence is GitHub Actions run [46598809765](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765), on commit `33462683d1fa50809af787a5c7e396229d2c8a3c). All six workflows associated with that commit completed successfully: Android build, A1 API 30/34 E2E, S1 doctor/integration and S2 integration/Debian 13 gates.
+This section supersedes earlier summary figures where they differ. The source of truth for the latest emulator evidence is GitHub Actions run [46598809765](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765), on commit `33462683d1fa50809af787a5c7e396229d2c8a3c`. All six workflows associated with that commit completed successfully: Android build, A1 API 30/34 E2E, S1 doctor/integration and S2 integration/Debian 13 gates.
 
 ### 9.1 Latest confirmed CI evidence
 

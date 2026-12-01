@@ -22,7 +22,7 @@ adb install -r app/build/outputs/apk/androidTest/github/debug/app-github-debug-a
 # MainActivity requests notification permission on Android 13+. Grant it on
 # the disposable CI emulator before the first Activity launch so the system
 # permission dialog cannot steal the Compose test's initial window.
-SDK_LEVEL=$(adb shell getprop ro.build.version.sdk | tr -d '\\r')
+SDK_LEVEL=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
 if [ "$SDK_LEVEL" -ge 33 ]; then
   adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 fi
@@ -368,7 +368,7 @@ run_test resumeForegroundSupervisorAfterStandaloneChildLifecycleTests "$TRANSPOR
 # is never used by CI as a state oracle. Require the measurements to be present
 # so a green process-boundary suite cannot silently omit its feasibility data.
 TRANSPORT_LOGS=$(adb logcat -d -s AAP2-TRANSPORT-P0)
-printf '%s\\n' "$TRANSPORT_LOGS"
+printf '%s\n' "$TRANSPORT_LOGS"
 for marker in 'TEST_ATTACH_BIND_MS=' 'CHILD_PSS_KB=' 'CHILD_IMPORTANCE=' 'BLOCKED_WORKER_STOP_TO_DEATH_MS='; do
   grep -q "$marker" <<<"$TRANSPORT_LOGS" || {
     echo "Missing transport process measurement: $marker" >&2
@@ -495,11 +495,11 @@ read_process_metrics() {
 
 capture_thread_inventory() {
   local cycle="$1" role="$2" pid="$3" raw tid name captured=0
-  raw=$(timeout 5 adb shell -T "for t in /proc/$pid/task/[0-9]*; do [ -r \"\$t/comm\" ] || continue; tid=\${t##*/}; name=\$(cat \"\$t/comm\" 2>/dev/null); printf '%s|%s\\n' \"\$tid\" \"\$name\"; done") || return 1
-  raw=$(tr -d '\\r' <<<"$raw")
+  raw=$(timeout 5 adb shell -T "for t in /proc/$pid/task/[0-9]*; do [ -r \"\$t/comm\" ] || continue; tid=\${t##*/}; name=\$(cat \"\$t/comm\" 2>/dev/null); printf '%s|%s\n' \"\$tid\" \"\$name\"; done") || return 1
+  raw=$(tr -d '\r' <<<"$raw")
   while IFS='|' read -r tid name; do
     [[ "$tid" =~ ^[0-9]+$ ]] || continue
-    printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$cycle" "$role" "$pid" "$tid" "$name" >> "$THREADS_FILE"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$cycle" "$role" "$pid" "$tid" "$name" >> "$THREADS_FILE"
     captured=$((captured + 1))
   done <<<"$raw"
   [ "$captured" -gt 0 ]
@@ -508,7 +508,7 @@ capture_thread_inventory() {
 capture_memory_snapshot() {
   local cycle="$1" role="$2" pid="$3"
   {
-    printf '\\n=== cycle=%s process=%s pid=%s ===\\n' "$cycle" "$role" "$pid"
+    printf '\n=== cycle=%s process=%s pid=%s ===\n' "$cycle" "$role" "$pid"
     echo '--- dumpsys meminfo ---'
     timeout 15 adb shell dumpsys meminfo "$pid" || echo 'dumpsys meminfo unavailable'
     echo '--- proc status ---'
@@ -525,7 +525,7 @@ sample_transport_resources() {
   child_metrics=$(read_process_metrics "$child") || return 1
   [ "$(process_pid "$PKG.transport")" = "$child" ] || return 1
   assert_parent_unchanged || return 1
-  printf '%s,%s,%s,%s,%s\\n' "$cycle" "$PARENT_PID" \
+  printf '%s,%s,%s,%s,%s\n' "$cycle" "$PARENT_PID" \
     "$parent_metrics" "$child" "$child_metrics" >> "$METRICS_FILE"
   capture_thread_inventory "$cycle" parent "$PARENT_PID" || return 1
   capture_thread_inventory "$cycle" child "$child" || return 1
