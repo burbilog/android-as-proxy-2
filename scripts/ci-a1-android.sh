@@ -14,6 +14,7 @@ PKG=net.isaeff.android.asproxy2
 RUNNER="${PKG}.test/androidx.test.runner.AndroidJUnitRunner"
 TEST=net.isaeff.android.asproxy.A1EnrollmentIntegrationTest
 TRANSPORT_TEST=net.isaeff.android.asproxy.TransportProcessBoundaryTest
+NETWORK_TEST=net.isaeff.android.asproxy.A1NetworkStateProbeTest
 STATE=/tmp/aap2-a1-ci
 
 sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" init
@@ -23,6 +24,10 @@ adb install -r app/build/outputs/apk/androidTest/github/debug/app-github-debug-a
 # the disposable CI emulator before the first Activity launch so the system
 # permission dialog cannot steal the Compose test's initial window.
 SDK_LEVEL=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+NETWORK_FILE="/tmp/aap2-network-transitions-${SDK_LEVEL}.jsonl"
+NETWORK_MONITOR_FILE="/tmp/aap2-network-monitor-${SDK_LEVEL}.jsonl"
+: > "$NETWORK_FILE"
+: > "$NETWORK_MONITOR_FILE"
 if [ "$SDK_LEVEL" -ge 33 ]; then
   adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 fi
@@ -146,14 +151,21 @@ restore_device_idle() {
   adb shell am set-inactive --user 0 "$PKG" false >/dev/null 2>&1 || true
 }
 
+restore_network_state() {
+  adb shell cmd connectivity airplane-mode disable >/dev/null 2>&1 || true
+  adb shell svc wifi enable >/dev/null 2>&1 || true
+  adb shell svc data enable >/dev/null 2>&1 || true
+}
+
 cleanup() {
+  restore_network_state || true
   restore_device_idle || true
   clear_blackhole || true
   if [ "${FAULT_ADB_ROOT:-0}" = 1 ]; then
     timeout 30 adb unroot >/dev/null 2>&1 || true
   fi
   # Release either instrumentation process on earlier failure.
-  adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-ui-verified-go; touch files/a1-ci-ui-release; touch files/a1-ci-release-test; touch files/a1-ci-release-upgrade-test; touch files/a1-ci-release-disconnect-test'" \
+  adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-ui-verified-go; touch files/a1-ci-ui-release; touch files/a1-ci-release-test; touch files/a1-ci-release-upgrade-test; touch files/a1-ci-release-disconnect-test; touch files/a1-ci-network-monitor-release'" \
     >/dev/null 2>&1 || true
   if [ -n "${WATCH_PID:-}" ]; then kill "$WATCH_PID" >/dev/null 2>&1 || true; fi
   if [ -n "${CHAOS_PID:-}" ]; then kill "$CHAOS_PID" >/dev/null 2>&1 || true; fi
