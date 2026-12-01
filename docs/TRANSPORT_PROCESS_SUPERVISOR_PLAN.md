@@ -458,7 +458,7 @@ Automated tests:
 - child self-kill after normal stop, failed attempt, parent Binder death and cleanup timeout;
 - child crash / LM kill and Android bound-service rebind;
 - parent process death/recreation with desired-running true and false;
-- no child retry loop and no retry-policy reset;
+- no child retry loop; replacing a child alone does not reset parent-owned retry/security policy, while a confirmed healthy transport resets the existing consecutive-failure and network-backoff state;
 - diagnostic writer is single-process; child events reach parent;
 - no private key or secret appears in IPC, logs or diagnostics;
 - all Android deadlines use elapsed realtime;
@@ -494,6 +494,35 @@ Do not disturb an enrolled production phone. Use disposable test enrollment, ser
 
 Exit gate: repeated failure cycles recover without resource growth; the parent remains responsive; the old child is confirmed dead before replacement; and end-to-end SOCKS CONNECT/payload succeeds after recovery.
 
+#### Phase 5 CI evidence — process churn passes, R14 remains open (2026-12-01)
+
+At commit `0510272f9a9272f3298b65e9b7a70359d1abdf54`, [A1 E2E run 46539079299](https://github.com/burbilog/android-as-proxy-2/actions/runs/46539079299) completed all six workflows successfully. Both Android API 30 and API 34 jobs passed 25/25 live child SIGKILL/replacement cycles. Recovery was consistently 12–14 seconds after the initial backoff reset.
+
+| Metric | API 30 | API 34 |
+| --- | ---: | ---: |
+| Parent threads, baseline → max | 23 → 24 | 23 → 24 |
+| Parent FDs, baseline → max | 56 → 56 | 79 → 79 |
+| Child threads, baseline → max | 36 → 36 | 36 → 36 |
+| Child FDs, baseline → max | 53 → 53 | 75 → 75 |
+| Parent RSS, baseline → max | 113,752 → 121,516 KiB | 109,192 → 110,720 KiB |
+| Child RSS, baseline → max | 112,724 → 113,140 KiB | 108,180 → 108,180 KiB |
+
+RSS is observational, not a hard budget. The conservative thread/FD high-water tripwires passed.
+
+Also passed on both APIs:
+- original child retired during a TCP blackhole in 46 seconds; after the blackhole was lifted, SOCKS payload recovered in 11 seconds;
+- the mixed workload restored all 64 greeting and 64 relay slots;
+- signed in-place update preserved Keystore identity, pinned host key and live SOCKS;
+- Direct Boot used the existing Keystore identity before first unlock.
+
+**R14 did not pass and is not waived by the green workflow.** Client-first half-close returned EOF to the client instead of the expected 4096-byte response on both APIs, although the controlled target verified the complete request and sent its response. Target-first failed on API 30 with `Transport endpoint is not connected`; API 34 passed. This localizes the observed defect to the JSch reverse-forward channel after target-side delivery, rather than to the Android SOCKS target connection.
+
+Source inspection confirms that the pinned JSch 2.28.8 `ChannelForwardedTCPIP` path closes the channel after one directional EOF, while `Channel.eof_remote()` closes the forwarded socket output stream instead of half-closing it. The same relevant behavior is present in the checked upstream master source; no directly applicable upstream fix was found in the targeted issue/PR search.
+
+A narrow AAP2-local replacement for `ChannelForwardedTCPIP` is now being validated. It preserves directional EOF, waits for the opposite direction to finish, and uses a close notification from the SOCKS connection owner to ensure that timed-out or retired connections do not leave a JSch channel behind. See [JSCH_2.28.8_AAP2_PATCH.md](JSCH_2.28.8_AAP2_PATCH.md). The R14 CI check has been changed from a warning to a strict gate. The patch has not yet passed CI.
+
+Still outstanding: 100 replacement cycles on explicit workflow dispatch, a multi-hour/24-hour unattended soak, and physical TC21 / Cruise2 acceptance. The successful run above is emulator evidence only.
+
 ## 5. Security and compatibility invariants
 
 - Strict pinned SSH host-key verification and pinned host-key algorithm remain mandatory on every child generation.
@@ -527,7 +556,7 @@ Rejected:
 Deferred pending evidence:
 - systemd oneshot/timer that automatically probes and restarts devices;
 - a local Android self-probe beyond cheap listener/registry invariants;
-- any JSch fork or upstream patch;
+- a broad JSch fork or SSH-library migration. A narrow local `ChannelForwardedTCPIP` patch is now evidence-backed and under validation; see [JSCH_2.28.8_AAP2_PATCH.md](JSCH_2.28.8_AAP2_PATCH.md);
 - new process-management mechanisms beyond child self-termination and Binder death;
 - additional server-side recovery logic beyond the existing targeted restart.
 
@@ -539,7 +568,7 @@ Deferred pending evidence:
 4. **Direct Boot Keystore:** access to the existing key from the secondary process before first unlock must be physically demonstrated.
 5. **Process importance and memory:** same-UID bound child importance and additional PSS must be measured on both target OEM devices.
 6. **Android service recreation:** bound-service automatic rebind behavior must be tested and fenced; do not assume process names alone prevent overlapping or stale service instances.
-7. **JSch protocol edge cases:** process replacement contains process-local state but does not fix a reproducible protocol defect. Real OpenSSH half-close and rekey tests remain mandatory.
+7. **JSch protocol edge cases:** process replacement contains process-local state but does not fix a reproducible protocol defect. R14 reproduced a directional EOF defect in JSch 2.28.8; the narrow local patch is under CI validation. Real OpenSSH half-close and rekey tests remain mandatory.
 
 ## 8. Completion definition
 
@@ -551,6 +580,7 @@ This work is complete only when:
 - Direct Boot, Keystore identity, pinned host key and in-place APK update remain intact;
 - server probe distinguishes greeting from CONNECT/payload verification;
 - repeated crash, blackhole, saturation and reconnect cycles return resources to baseline;
+- real OpenSSH reverse-forward half-close passes in both directions on API 30 and API 34;
 - physical acceptance and CI results are recorded accurately.
 
 No PR merge, APK build publication, release, server configuration change or production device reset is authorized by this plan alone.
