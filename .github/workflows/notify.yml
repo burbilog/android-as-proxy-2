@@ -15,7 +15,14 @@ on:
 
 # Never check out PR code or consume its artifacts in this privileged workflow.
 # The notifications environment must allow only the master branch.
-permissions: {}
+# Serialize workflow_run notifications. GitHub keeps only the newest pending
+# run, so it performs the final repository-wide active-run check.
+concurrency:
+  group: aap2-ci-notifications-${{ github.event_name }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
 
 jobs:
   notify:
@@ -27,7 +34,40 @@ jobs:
     timeout-minutes: 2
     environment: notifications
     steps:
+      - name: Check for other active workflow runs
+        id: active-runs
+        if: github.event_name == 'workflow_run'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # Include queued and waiting runs, not only runners currently executing.
+          # Exclude this notification run itself; other notifier runs remain visible.
+          for status in queued in_progress waiting requested pending; do
+            response=$(curl --disable --fail --silent --show-error \
+              --proto '=https' --connect-timeout 5 --max-time 10 \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs?status=$status&per_page=100")
+
+            other_runs=$(jq --arg current "$GITHUB_RUN_ID" \
+              '[.workflow_runs[] | select((.id | tostring) != $current)] | length' \
+              <<< "$response")
+
+            if (( other_runs > 0 )); then
+              echo "Found $other_runs other workflow run(s) with status '$status'; skipping this notification."
+              exit 0
+            fi
+          done
+
+          echo "No other active workflow runs; notification may be sent."
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
       - name: Send ntfy notification
+        if: github.event_name == 'workflow_dispatch' || steps.active-runs.outputs.ready == 'true'
         shell: bash
         env:
           NTFY_URL: ${{ secrets.NTFY_URL }}
@@ -66,7 +106,7 @@ jobs:
             if [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
               click="$click/runs/$SOURCE_RUN_ID"
             fi
-            printf -v message '%s: %s\nCommit: %.12s\nCheck other workflows before merging.' \
+            printf -v message '%s: %s\nCommit: %.12s\nNo other active GitHub Actions runs remain.' \
               "$WORKFLOW_NAME" "$CONCLUSION" "$HEAD_SHA"
           fi
 
