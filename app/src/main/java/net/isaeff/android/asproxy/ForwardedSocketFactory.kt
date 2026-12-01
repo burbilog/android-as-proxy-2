@@ -109,16 +109,23 @@ internal class ForwardedSocketFactory(
                 registered = true
                 allocating--
             }
-            beforeConnect?.invoke()
-            next.connect(InetSocketAddress(
-                InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port), connectTimeoutMs)
+            val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            // Bind and register the source port before connect(): the SOCKS
+            // accept loop may reject/close the connection before connect()
+            // returns, and that close must still find this tracked socket.
+            next.bind(InetSocketAddress(loopback, 0))
+            val localPort = next.localPort
             synchronized(lock) {
                 if (sealed) throw SocketException("Forwarded socket factory retired")
-                val localPort = next.localPort
                 if (localPort !in 1..65535 || socketsByLocalPort.containsKey(localPort))
                     throw SocketException("Invalid or duplicate forwarded socket source port")
                 next.rememberLocalPort(localPort)
                 socketsByLocalPort[localPort] = next
+            }
+            beforeConnect?.invoke()
+            next.connect(InetSocketAddress(loopback, port), connectTimeoutMs)
+            synchronized(lock) {
+                if (sealed) throw SocketException("Forwarded socket factory retired")
             }
             return next
         } catch (e: Exception) {
