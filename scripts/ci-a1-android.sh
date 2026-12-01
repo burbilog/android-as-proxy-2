@@ -665,19 +665,28 @@ wait_network_stopped() {
 }
 
 wait_payload_after_network() {
-  local label="$1" before_attempts="$2" timeout_seconds="${3:-120}"
+  local label="$1" before_attempts="$2" timeout_seconds="${3:-240}"
   local started=$SECONDS deadline=$((SECONDS + timeout_seconds)) snapshot attempts
-  local next_sample=$((SECONDS + 5)) elapsed
+  local next_sample=$((SECONDS + 5)) next_probe=$((SECONDS + 180)) elapsed
+  # Do not actively connect to the remote reverse listener while waiting for
+  # OpenSSH ClientAlive to retire a stale session. Each SOCKS probe opens a
+  # forwarded-tcpip channel; repeated probes can keep sshd's poll loop active
+  # and starve its ClientAlive timeout. Collect passive /proc, ss and Android
+  # diagnostics for 180 seconds, then probe at 20-second intervals.
+  echo "A1 network recovery: passive observation for 180s before SOCKS payload probes label=$label"
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if payload_ok; then
-      snapshot=$(network_sample "$label") || return 1
-      attempts=$(network_attempts "$snapshot")
-      if [ "$attempts" -le "$before_attempts" ]; then
-        echo "A1 payload returned without a new transport attempt: before=$before_attempts after=$attempts" >&2
-        return 1
+    if [ "$SECONDS" -ge "$next_probe" ]; then
+      if payload_ok; then
+        snapshot=$(network_sample "$label") || return 1
+        attempts=$(network_attempts "$snapshot")
+        if [ "$attempts" -le "$before_attempts" ]; then
+          echo "A1 payload returned without a new transport attempt: before=$before_attempts after=$attempts" >&2
+          return 1
+        fi
+        echo "A1 network payload recovered label=$label recovery_seconds=$((SECONDS - started)) attempts=$before_attempts->$attempts"
+        return 0
       fi
-      echo "A1 network payload recovered label=$label recovery_seconds=$((SECONDS - started)) attempts=$before_attempts->$attempts"
-      return 0
+      next_probe=$((SECONDS + 20))
     fi
     if [ "$SECONDS" -ge "$next_sample" ]; then
       elapsed=$((SECONDS - started))
@@ -797,7 +806,7 @@ run_airplane_outage() {
     return 1
   fi
   wait_network_kind "$baseline_kind" 120 "${label}_network_restored" || return 1
-  wait_payload_after_network "${label}_payload_restored" "$attempts_end" 120 || return 1
+  wait_payload_after_network "${label}_payload_restored" "$attempts_end" 240 || return 1
   echo "A1 PASS: airplane outage label=$label duration=${duration}s child_attempts_during_outage=$attempts_delta"
 }
 
@@ -1281,14 +1290,14 @@ if [ "$BASE_KIND" = wifi ]; then
     cellular)
       CELLULAR_AVAILABLE=1
       wait_network_stopped "$BASE_GENERATION" 60 "wifi_to_cellular_child_retired" || exit 1
-      wait_payload_after_network "wifi_to_cellular_payload" "$BASE_ATTEMPTS" 120 || exit 1
+      wait_payload_after_network "wifi_to_cellular_payload" "$BASE_ATTEMPTS" 240 || exit 1
       CELL_SNAPSHOT=$(network_snapshot) || exit 1
       CELL_ATTEMPTS=$(network_attempts "$CELL_SNAPSHOT")
       CELL_GENERATION=$(network_generation "$CELL_SNAPSHOT")
       adb shell svc wifi enable >/dev/null || exit 1
       wait_network_kind wifi 120 "cellular_to_wifi_network" || exit 1
       wait_network_stopped "$CELL_GENERATION" 60 "cellular_to_wifi_child_retired" || exit 1
-      wait_payload_after_network "cellular_to_wifi_payload" "$CELL_ATTEMPTS" 120 || exit 1
+      wait_payload_after_network "cellular_to_wifi_payload" "$CELL_ATTEMPTS" 240 || exit 1
       ;;
     none)
       network_sample "wifi_network_lost_no_cellular" >/dev/null || exit 1
@@ -1300,7 +1309,7 @@ if [ "$BASE_KIND" = wifi ]; then
       echo 'A1 INFO: emulator has no cellular default network; Wi-Fi loss/recovery tested, cellular handover unsupported'
       adb shell svc wifi enable >/dev/null || exit 1
       wait_network_kind wifi 120 "wifi_network_restored" || exit 1
-      wait_payload_after_network "wifi_payload_restored" "$BASE_ATTEMPTS" 120 || exit 1
+      wait_payload_after_network "wifi_payload_restored" "$BASE_ATTEMPTS" 240 || exit 1
       ;;
     ethernet|vpn|other)
       echo "A1 UNSUPPORTED: Wi-Fi disable changed the default to $NETWORK_KIND; no genuine Wi-Fi/mobile handover can be claimed"
@@ -1336,7 +1345,7 @@ if [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = cellular ]; then
   fi
   adb shell svc data enable >/dev/null || exit 1
   wait_network_kind cellular 120 "cellular_data_restored" || exit 1
-  wait_payload_after_network "cellular_payload_restored" "$CELL_ATTEMPTS" 120 || exit 1
+  wait_payload_after_network "cellular_payload_restored" "$CELL_ATTEMPTS" 240 || exit 1
   echo 'A1 PASS: cellular data loss and recovery'
 elif [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = wifi ]; then
   # The Wi-Fi -> cellular -> Wi-Fi handover above exercised both active paths.
