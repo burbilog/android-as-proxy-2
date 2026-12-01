@@ -35,8 +35,9 @@ fi
 run_test() {
   local method="$1"
   local test_class="${2:-$TEST}"
+  local timeout_seconds="${3:-180}"
   local output
-  output=$(timeout 180 adb shell am instrument -w \
+  output=$(timeout "$timeout_seconds" adb shell am instrument -w \
     -e class "${test_class}#${method}" "$RUNNER")
   printf '%s\n' "$output"
   grep -q 'OK (1 test)' <<<"$output" || {
@@ -759,7 +760,7 @@ wait "$TEST_PID"
 # A fake direct receiver callback exercises the negative guard: a manual
 # Disconnect must survive any later MY_PACKAGE_REPLACED broadcast.
 # This test explicitly reconnects at the end for the subsequent boot gate.
-run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect &
+run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" 360 &
 TEST_PID=$!
 # Wait for the test to actually stop and reconnect the service before curl.
 # Without this handshake, the host could curl through the OLD listener
@@ -783,18 +784,27 @@ for i in $(seq 1 25); do
   sleep 1
 done
 [ "$SUCCESS" = 1 ] || { echo 'A1 manually reconnected SOCKS5 not usable' >&2; exit 1; }
-adb shell -T "run-as $PKG touch files/a1-ci-release-disconnect-test"
-wait "$TEST_PID"
 echo 'A1 PASS: explicit Disconnect suppresses update auto-restart; explicit Connect resumes'
+# Keep the instrumentation test waiting on its release marker while exercising
+# Doze. Finishing am instrument first can terminate the app process and FGS.
 # Force real Android deep Doze and App Standby after all instrumentation has exited.
 # Recovery must happen without launching an Activity or sending a Connect command.
 restore_device_idle
-DOZE_PARENT=$(process_pid "$PKG")
-DOZE_CHILD=$(process_pid "$PKG.transport")
-single_pid "$DOZE_PARENT"
-single_pid "$DOZE_CHILD"
-assert_parent_unchanged
-payload_ok
+doze_fail() {
+  echo "$*" >&2
+  fault_evidence
+  adb shell dumpsys deviceidle >&2 || true
+  exit 1
+}
+DOZE_PARENT=$(process_pid "$PKG") || doze_fail 'A1 could not query the app process before Doze'
+DOZE_CHILD=$(process_pid "$PKG.transport") || doze_fail 'A1 could not query the transport child before Doze'
+single_pid "$DOZE_PARENT" || doze_fail "A1 app process is absent before Doze (pid='$DOZE_PARENT')"
+single_pid "$DOZE_CHILD" || doze_fail "A1 transport child is absent before Doze (pid='$DOZE_CHILD')"
+# Instrumentation may have replaced the process used by earlier churn tests.
+# Establish a fresh baseline for this Doze phase while its test is held alive.
+PARENT_PID="$DOZE_PARENT"
+assert_parent_unchanged || doze_fail 'A1 app process changed before entering Doze'
+payload_ok || doze_fail 'A1 SOCKS5 payload is unavailable before entering Doze'
 
 if ! adb shell dumpsys deviceidle force-idle >/dev/null; then
   echo 'A1 could not force Android into deep Doze' >&2
@@ -831,7 +841,7 @@ if [[ "$DEEP_AFTER_WAIT" != IDLE && "$DEEP_AFTER_WAIT" != IDLE_MAINTENANCE ]] ||
   restore_device_idle
   exit 1
 fi
-assert_parent_unchanged
+assert_parent_unchanged || doze_fail 'A1 app process changed while Doze/App Standby was active'
 if payload_ok; then IDLE_PAYLOAD=available; else IDLE_PAYLOAD=unavailable; fi
 
 # Restore Android state and wait for a real SOCKS CONNECT + HTTP payload.
@@ -853,7 +863,7 @@ fi
 SUCCESS=0
 DEADLINE=$((SECONDS + 120))
 while [ "$SECONDS" -lt "$DEADLINE" ]; do
-  assert_parent_unchanged
+  assert_parent_unchanged || doze_fail 'A1 app process changed during Doze recovery'
   if payload_ok; then SUCCESS=1; break; fi
   sleep 1
 done
@@ -864,11 +874,13 @@ done
   adb shell dumpsys deviceidle >&2 || true
   exit 1
 }
-DOZE_CHILD_AFTER=$(process_pid "$PKG.transport")
-single_pid "$DOZE_CHILD_AFTER"
-assert_parent_unchanged
+DOZE_CHILD_AFTER=$(process_pid "$PKG.transport") || doze_fail 'A1 could not query the transport child after Doze'
+single_pid "$DOZE_CHILD_AFTER" || doze_fail "A1 transport child is absent after Doze recovery (pid='$DOZE_CHILD_AFTER')"
+assert_parent_unchanged || doze_fail 'A1 app process changed after Doze recovery'
 echo "A1 PASS: Doze/App Standby recovery_seconds=$((SECONDS - STARTED)) payload_during_idle=$IDLE_PAYLOAD child=$DOZE_CHILD->$DOZE_CHILD_AFTER"
 
+adb shell -T "run-as $PKG touch files/a1-ci-release-disconnect-test"
+wait "$TEST_PID"
 # A real FBE cold reboot: test no user unlock and no adb reverse repair.
 # Clear old process logs so the child-process Direct Boot marker is unambiguous.
 adb logcat -c
