@@ -24,12 +24,12 @@ The same paths remain in the upstream `master` source checked during this invest
 Only the `ChannelForwardedTCPIP` class is replaced. The rest of the pinned JSch 2.28.8 artifact is retained unchanged.
 
 - On remote SSH EOF, use `Socket.shutdownOutput()` for the forwarded socket, preserving its input direction. Non-AAP2 socket/daemon behavior falls back to the upstream path.
-- After local EOF, keep the channel alive for the opposite direction until remote EOF or explicit socket-owner closure, with a monotonic 180-second upper bound as a final backstop. The SOCKS relay has the same half-close idle budget and normally wakes the reader by closing its owned socket first.
+- After local EOF, keep the channel alive for the opposite direction until remote EOF or explicit socket-owner closure, with a monotonic 180-second idle timeout as a final backstop. Incoming SSH channel payload refreshes this timer, so a long-running transfer is not cut off merely because the half-closed connection is older than 180 seconds. The SOCKS relay has the same half-close idle budget and normally wakes the reader by closing its owned socket first.
 - Add the optional `CloseAwareSocket` callback. AAP2's tracked forwarded socket implements it.
 - For forced timeout/error/shutdown paths, `Socks5ProxyServer` notifies `ForwardedSocketFactory` using the accepted socket's remote source port. The matching JSch socket is closed and the waiting channel reader is woken. This prevents a timed-out half-closed channel from outliving the SOCKS registry entry.
 - Do **not** abort the JSch socket on graceful SOCKS outcomes (`NORMAL_EOF`, `NEGOTIATION_ENDED`, `DNS_FAILED`, or `CONNECT_FAILED`). The SOCKS response and FIN must drain through the JSch reader first. An unconditional owner-close callback discarded the valid `05 FF` unsupported-authentication response in the seeded workload; this was reproduced in API 30 CI and is now covered by a dedicated regression test.
 - A socket rejected before SOCKS admission is closed immediately and its JSch-side connect is failed; no SOCKS response exists to preserve.
-- A monotonic 180-second bound prevents a JSch channel from waiting forever if a peer never sends the opposite EOF and no SOCKS timeout callback remains to wake it.
+- A monotonic 180-second idle bound prevents a JSch channel from waiting forever if a peer never sends the opposite EOF and no SOCKS timeout callback remains to wake it. Each successfully delivered incoming SSH payload refreshes the bound, so active long transfers are not cut off.
 - During generation retirement, closing the forwarded socket factory also wakes all affected channel readers.
 
 This does not change SSH algorithms, authentication, host-key verification, enrollment, forwarding permissions, server configuration or the selected SSH library.
@@ -51,7 +51,7 @@ The strict CI R14 test must pass on both API 30 and API 34:
 - client-first: the target receives the full request after EOF, returns the full response, and the client receives it before EOF;
 - target-first: the client receives target EOF, sends its remaining payload, and the target verifies the complete payload;
 - forced SOCKS timeout/shutdown closes the matching JSch forwarded socket, while graceful protocol replies (including unsupported authentication method) drain before closure;
-- local-first EOF waits for the opposite EOF only up to the monotonic 180-second backstop;
+- local-first EOF waits for the opposite EOF only up to a monotonic 180-second idle backstop, refreshed by reverse-direction SSH payload;
 - existing 25-cycle process churn, resource high-water checks, blackhole recovery, 64-slot capacity, Direct Boot and update tests remain green.
 
 A CI pass is still emulator evidence only. Physical TC21 / Cruise2 testing and the multi-hour/24-hour soak remain separate gates.
