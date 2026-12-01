@@ -226,7 +226,7 @@ class Socks5ProxyServer internal constructor(
                         }
                     }
                 } finally {
-                    if (connection == null) closeQuietly(client)
+                    if (connection == null) closeAcceptedClient(client)
                 }
                 val admitted = connection
                 if (admitted == null) {
@@ -357,13 +357,7 @@ class Socks5ProxyServer internal constructor(
                 connection.socketsClosed = true
                 finalizeIfComplete(connection)
             }
-            if (remotePort in 1..65535) {
-                try {
-                    onClientClosed?.invoke(remotePort)
-                } catch (_: RuntimeException) {
-                    // Socket cleanup/accounting must not depend on the callback.
-                }
-            }
+            notifyClientClosed(remotePort)
         }
     }
 
@@ -663,6 +657,21 @@ class Socks5ProxyServer internal constructor(
         trackedWrite(connection, connection.down) {
             output.write(byteArrayOf(0x05, code.toByte(), 0, 0x01, 0, 0, 0, 0, 0, 0))
             output.flush()
+        }
+    }
+
+    private fun closeAcceptedClient(client: Socket) {
+        val remotePort = client.port
+        closeQuietly(client)
+        notifyClientClosed(remotePort)
+    }
+
+    private fun notifyClientClosed(remotePort: Int) {
+        if (remotePort !in 1..65535) return
+        try {
+            onClientClosed?.invoke(remotePort)
+        } catch (_: RuntimeException) {
+            // Socket cleanup/accounting must not depend on the callback.
         }
     }
 
