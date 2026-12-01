@@ -1143,6 +1143,169 @@ echo "A1 PASS: Doze/App Standby recovery_seconds=$((SECONDS - STARTED)) payload_
 
 adb shell -T "run-as $PKG touch files/a1-ci-release-disconnect-test"
 wait "$TEST_PID"
+
+# Keep instrumentation alive while the host changes Android's actual default
+# network. Snapshots come from ConnectivityManager and LiveTransportDiagnostics,
+# not from parsing logcat or assuming that a radio toggle changed the route.
+restore_network_state
+run_test a1_4_networkStateSnapshotsUntilReleased "$NETWORK_TEST" 3600 &
+NETWORK_TEST_PID=$!
+NETWORK_READY=0
+for i in $(seq 1 120); do
+  if adb shell -T "run-as $PKG test -f files/a1-ci-network-monitor-ready" >/dev/null 2>&1; then
+    NETWORK_READY=1
+    break
+  fi
+  if ! kill -0 "$NETWORK_TEST_PID" 2>/dev/null; then
+    echo 'A1 network snapshot instrumentation exited before readiness' >&2
+    exit 1
+  fi
+  sleep 1
+done
+[ "$NETWORK_READY" = 1 ] || {
+  echo 'A1 network snapshot instrumentation did not become ready' >&2
+  exit 1
+}
+
+NETWORK_PARENT_PID=$(process_pid "$PKG") || exit 1
+single_pid "$NETWORK_PARENT_PID" || {
+  echo "A1 expected one parent process before network transitions, got '$NETWORK_PARENT_PID'" >&2
+  exit 1
+}
+PARENT_PID="$NETWORK_PARENT_PID"
+BASE_SNAPSHOT=$(network_snapshot) || exit 1
+BASE_KIND=$(network_kind "$BASE_SNAPSHOT")
+case "$BASE_KIND" in
+  wifi|cellular|ethernet|vpn) ;;
+  *)
+    echo "A1 no usable default network before transition test: $BASE_SNAPSHOT" >&2
+    exit 1
+    ;;
+esac
+network_sample "baseline" >/dev/null || exit 1
+payload_ok || {
+  echo 'A1 baseline SOCKS5 payload failed before network transitions' >&2
+  exit 1
+}
+BASE_ATTEMPTS=$(network_attempts "$BASE_SNAPSHOT")
+BASE_GENERATION=$(network_generation "$BASE_SNAPSHOT")
+[ -n "$BASE_GENERATION" ] || {
+  echo 'A1 no live child generation before network transitions' >&2
+  exit 1
+}
+echo "A1 network baseline transport=$BASE_KIND generation=$BASE_GENERATION"
+
+CELLULAR_AVAILABLE=0
+if [ "$BASE_KIND" = wifi ]; then
+  adb shell svc data enable >/dev/null 2>&1 || true
+  if ! adb shell svc wifi disable >/dev/null; then
+    echo 'A1 could not disable Wi-Fi for the handover test' >&2
+    exit 1
+  fi
+  NETWORK_KIND=''
+  DEADLINE=$((SECONDS + 60))
+  while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    SNAPSHOT=$(network_snapshot) || exit 1
+    NETWORK_KIND=$(network_kind "$SNAPSHOT")
+    if [ "$NETWORK_KIND" != wifi ]; then break; fi
+    sleep 1
+  done
+  case "$NETWORK_KIND" in
+    cellular)
+      CELLULAR_AVAILABLE=1
+      wait_network_retired "$BASE_GENERATION" 60 "wifi_to_cellular_child_retired" || exit 1
+      wait_payload_after_network "wifi_to_cellular_payload" "$BASE_ATTEMPTS" 120 || exit 1
+      CELL_SNAPSHOT=$(network_snapshot) || exit 1
+      CELL_ATTEMPTS=$(network_attempts "$CELL_SNAPSHOT")
+      CELL_GENERATION=$(network_generation "$CELL_SNAPSHOT")
+      adb shell svc wifi enable >/dev/null || exit 1
+      wait_network_kind wifi 120 "cellular_to_wifi_network" || exit 1
+      wait_network_retired "$CELL_GENERATION" 60 "cellular_to_wifi_child_retired" || exit 1
+      wait_payload_after_network "cellular_to_wifi_payload" "$CELL_ATTEMPTS" 120 || exit 1
+      ;;
+    none)
+      network_sample "wifi_network_lost_no_cellular" >/dev/null || exit 1
+      wait_network_retired "$BASE_GENERATION" 60 "wifi_child_retired_no_cellular" || exit 1
+      if payload_ok; then
+        echo 'A1 SOCKS5 payload remained available after Wi-Fi loss without cellular fallback' >&2
+        exit 1
+      fi
+      echo 'A1 INFO: emulator has no cellular default network; Wi-Fi loss/recovery tested, cellular handover unsupported'
+      adb shell svc wifi enable >/dev/null || exit 1
+      wait_network_kind wifi 120 "wifi_network_restored" || exit 1
+      wait_payload_after_network "wifi_payload_restored" "$BASE_ATTEMPTS" 120 || exit 1
+      ;;
+    ethernet|vpn|other)
+      echo "A1 UNSUPPORTED: Wi-Fi disable changed the default to $NETWORK_KIND; no genuine Wi-Fi/mobile handover can be claimed"
+      network_sample "wifi_toggle_other_transport" >/dev/null || exit 1
+      adb shell svc wifi enable >/dev/null || exit 1
+      wait_network_kind wifi 120 "wifi_network_restored" || exit 1
+      ;;
+    *)
+      echo "A1 Wi-Fi disable did not change the default network: $NETWORK_KIND" >&2
+      exit 1
+      ;;
+  esac
+elif [ "$BASE_KIND" = cellular ]; then
+  CELLULAR_AVAILABLE=1
+else
+  echo "A1 UNSUPPORTED: emulator default transport is $BASE_KIND; Wi-Fi/mobile radio handover is unavailable"
+fi
+
+if [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = cellular ]; then
+  CELL_GENERATION="$BASE_GENERATION"
+  CELL_ATTEMPTS="$BASE_ATTEMPTS"
+  if ! adb shell svc data disable >/dev/null; then
+    echo 'A1 could not disable mobile data on the cellular default network' >&2
+    exit 1
+  fi
+  wait_network_kind none 60 "cellular_data_disabled" || exit 1
+  wait_network_retired "$CELL_GENERATION" 60 "cellular_child_retired" || exit 1
+  if payload_ok; then
+    echo 'A1 SOCKS5 payload remained available after mobile data was disabled' >&2
+    exit 1
+  fi
+  adb shell svc data enable >/dev/null || exit 1
+  wait_network_kind cellular 120 "cellular_data_restored" || exit 1
+  wait_payload_after_network "cellular_payload_restored" "$CELL_ATTEMPTS" 120 || exit 1
+elif [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = wifi ]; then
+  # The Wi-Fi -> cellular -> Wi-Fi handover above exercised both active paths.
+  echo 'A1 PASS: Wi-Fi/cellular default-network handover and return'
+else
+  echo 'A1 UNSUPPORTED: emulator exposes no validated cellular default path'
+fi
+
+restore_network_state
+wait_network_kind "$BASE_KIND" 120 "network_baseline_restored" || exit 1
+payload_ok || {
+  echo 'A1 baseline SOCKS5 payload did not survive radio-state restoration' >&2
+  exit 1
+}
+
+# Real Android network loss, distinct from the TCP blackhole above. The
+# monitor records default-network capabilities, parent/child resource counts,
+# process attempts and the parent-owned retry delay throughout each outage.
+run_airplane_outage 30 "airplane-30s" "$BASE_KIND" || exit 1
+run_airplane_outage 300 "airplane-5m" "$BASE_KIND" || exit 1
+run_airplane_outage 1800 "airplane-30m" "$BASE_KIND" || exit 1
+
+# Release the monitor only after all network restoration checks have passed.
+adb shell -T "run-as $PKG touch files/a1-ci-network-monitor-release"
+wait "$NETWORK_TEST_PID"
+adb shell -T "run-as $PKG cat files/a1-ci-network-snapshots.jsonl" > "$NETWORK_MONITOR_FILE"
+python3 - "$NETWORK_MONITOR_FILE" <<'PY'
+import json, sys
+items = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+delays = [int(item["retry_delay_ms"]) for item in items if item.get("retry_delay_ms") is not None]
+if not items:
+    raise SystemExit("A1 network monitor produced no structured samples")
+if any(delay > 120_000 for delay in delays):
+    raise SystemExit("A1 retry delay exceeded the 120-second cap")
+if 120_000 not in delays:
+    raise SystemExit("A1 30-minute outage did not exercise the 120-second retry cap")
+print("A1 PASS: network monitor samples={} max_retry_delay_ms={}".format(len(items), max(delays or [0])))
+PY
+
 # A real FBE cold reboot: test no user unlock and no adb reverse repair.
 # Clear old process logs so the child-process Direct Boot marker is unambiguous.
 adb logcat -c
