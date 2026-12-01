@@ -31,7 +31,7 @@ jobs:
       matrix:
         api-level: ['30', '34']
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - name: Checkout A1 Android app
         uses: actions/checkout@v4
@@ -96,4 +96,6 @@ jobs:
             /tmp/aap2-transport-churn-${{ matrix.api-level }}.summary
             /tmp/aap2-transport-churn-${{ matrix.api-level }}.threads.tsv
             /tmp/aap2-transport-churn-${{ matrix.api-level }}.memory.txt
+            /tmp/aap2-network-transitions-${{ matrix.api-level }}.jsonl
+            /tmp/aap2-network-monitor-${{ matrix.api-level }}.jsonl
           if-no-files-found: ignore
