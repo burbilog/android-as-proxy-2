@@ -504,13 +504,159 @@ await_replacement_payload() {
 
 read_process_metrics() {
   local pid="$1" output
-  output=$(timeout 5 adb shell -T "p=/proc/$pid; test -r \"\$p/status\" || exit 1; rss=\$(awk '\$1 == \"VmRSS:\" {print \$2}' \"\$p/status\"); threads=\$(awk '\$1 == \"Threads:\" {print \$2}' \"\$p/status\"); fds=\$(ls \"\$p/fd\" 2>/dev/null | wc -l); printf '%s,%s,%s\n' \"\$rss\" \"\$threads\" \"\$fds\"") || return 1
-  output=$(tr -d '\r ' <<<"$output")
+  output=$(timeout 5 adb shell -T "p=/proc/$pid; test -r \"\$p/status\" || exit 1; rss=\$(awk '\$1 == \"VmRSS:\" {print \$2}' \"\$p/status\"); threads=\$(awk '\$1 == \"Threads:\" {print \$2}' \"\$p/status\"); fds=\$(ls \"\$p/fd\" 2>/dev/null | wc -l); printf '%s,%s,%s\\n' \"\$rss\" \"\$threads\" \"\$fds\"") || return 1
+  output=$(tr -d '\\r ' <<<"$output")
   [[ "$output" =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] || {
     echo "A1 invalid /proc metrics for PID $pid: $output" >&2
     return 1
   }
   printf '%s' "$output"
+}
+
+network_snapshot() {
+  local output
+  output=$(timeout 5 adb shell -T "run-as $PKG cat files/a1-ci-network-snapshot-current.json" |
+    tr -d '\\r') || return 1
+  python3 - "$output" <<'PY' >/dev/null || return 1
+import json, sys, time
+try:
+    item = json.loads(sys.argv[1])
+    if abs(time.time() * 1000 - item["wall_ms"]) > 30_000:
+        raise ValueError("network monitor snapshot is stale")
+except Exception as exc:
+    print("A1 invalid/stale structured network snapshot: " + str(exc), file=sys.stderr)
+    raise SystemExit(1)
+PY
+  printf '%s' "$output"
+}
+
+network_kind() {
+  python3 - "$1" <<'PY'
+import json, sys
+item = json.loads(sys.argv[1])
+for name in ("wifi", "cellular", "ethernet", "vpn"):
+    if item.get("transport_" + name):
+        print(name)
+        raise SystemExit(0)
+print("none" if not item.get("network_present") else "other")
+PY
+}
+
+network_attempts() {
+  python3 - "$1" <<'PY'
+import json, sys
+print(int(json.loads(sys.argv[1])["process_attempts"]))
+PY
+}
+
+network_retry_delay() {
+  python3 - "$1" <<'PY'
+import json, sys
+value = json.loads(sys.argv[1]).get("retry_delay_ms")
+print(0 if value is None else int(value))
+PY
+}
+
+network_retirement_reason() {
+  python3 - "$1" <<'PY'
+import json, sys
+print(json.loads(sys.argv[1]).get("last_retirement_reason") or "")
+PY
+}
+
+network_airplane_mode() {
+  python3 - "$1" <<'PY'
+import json, sys
+print("true" if json.loads(sys.argv[1]).get("airplane_mode") else "false")
+PY
+}
+
+network_sample() {
+  local label="$1" snapshot parent child parent_metrics child_metrics
+  snapshot=$(network_snapshot) || return 1
+  parent=$(process_pid "$PKG") || return 1
+  single_pid "$parent" || {
+    echo "A1 expected one parent process during network test, got '$parent'" >&2
+    return 1
+  }
+  [ "$parent" = "$NETWORK_PARENT_PID" ] || {
+    echo "A1 parent process changed during network test: expected $NETWORK_PARENT_PID got $parent" >&2
+    return 1
+  }
+  parent_metrics=$(read_process_metrics "$parent") || return 1
+  child=$(process_pid "$PKG.transport") || return 1
+  if [ -n "$child" ]; then
+    single_pid "$child" || {
+      echo "A1 overlapping transport child processes during network test: $child" >&2
+      return 1
+    }
+    child_metrics=$(read_process_metrics "$child" 2>/dev/null || printf 'gone')
+  else
+    child_metrics=absent
+  fi
+  python3 - "$snapshot" "$label" "$parent" "$parent_metrics" "$child" "$child_metrics" >> "$NETWORK_FILE" <<'PY'
+import json, sys
+item = json.loads(sys.argv[1])
+item["host_label"] = sys.argv[2]
+item["parent_pid"] = int(sys.argv[3])
+item["parent_rss_threads_fds"] = sys.argv[4]
+item["child_pid"] = int(sys.argv[5]) if sys.argv[5] else None
+item["child_rss_threads_fds"] = sys.argv[6]
+print(json.dumps(item, sort_keys=True, separators=(",", ":")))
+PY
+  printf '%s' "$snapshot"
+}
+
+wait_network_kind() {
+  local expected="$1" timeout_seconds="${2:-120}" label="${3:-network_kind}"
+  local deadline=$((SECONDS + timeout_seconds)) snapshot kind
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    snapshot=$(network_snapshot) || return 1
+    kind=$(network_kind "$snapshot")
+    if [ "$kind" = "$expected" ]; then
+      network_sample "$label" >/dev/null || return 1
+      return 0
+    fi
+    sleep 1
+  done
+  echo "A1 network kind timeout: expected=$expected actual=$kind snapshot=$snapshot" >&2
+  return 1
+}
+
+wait_network_retired() {
+  local timeout_seconds="${1:-60}" label="${2:-network_retired}"
+  local deadline=$((SECONDS + timeout_seconds)) snapshot reason
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    snapshot=$(network_snapshot) || return 1
+    reason=$(network_retirement_reason "$snapshot")
+    if [ "$reason" = NETWORK ]; then
+      network_sample "$label" >/dev/null || return 1
+      return 0
+    fi
+    sleep 1
+  done
+  echo "A1 network loss did not retire the child with NETWORK reason: $snapshot" >&2
+  return 1
+}
+
+wait_payload_after_network() {
+  local label="$1" before_attempts="$2" timeout_seconds="${3:-120}"
+  local started=$SECONDS deadline=$((SECONDS + timeout_seconds)) snapshot attempts
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if payload_ok; then
+      snapshot=$(network_sample "$label") || return 1
+      attempts=$(network_attempts "$snapshot")
+      if [ "$attempts" -le "$before_attempts" ]; then
+        echo "A1 payload returned without a new transport attempt: before=$before_attempts after=$attempts" >&2
+        return 1
+      fi
+      echo "A1 network payload recovered label=$label recovery_seconds=$((SECONDS - started)) attempts=$before_attempts->$attempts"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "A1 network payload recovery timed out label=$label" >&2
+  return 1
 }
 
 capture_thread_inventory() {
