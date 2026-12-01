@@ -125,7 +125,8 @@ internal class ForwardedSocketFactory(
             beforeConnect?.invoke()
             next.connect(InetSocketAddress(loopback, port), connectTimeoutMs)
             synchronized(lock) {
-                if (sealed) throw SocketException("Forwarded socket factory retired")
+                if (sealed || next.isClosed)
+                    throw SocketException("Forwarded socket factory retired during connect")
             }
             return next
         } catch (e: Exception) {
