@@ -347,7 +347,9 @@ class Socks5ProxyServer internal constructor(
     }
 
     private fun closeOwnedSockets(connection: Connection) {
-        val peer = synchronized(registryLock) { connection.peer }
+        val (peer, reason) = synchronized(registryLock) {
+            connection.peer to connection.reason
+        }
         val remotePort = connection.client.port
         try {
             closeQuietly(connection.client)
@@ -357,8 +359,32 @@ class Socks5ProxyServer internal constructor(
                 connection.socketsClosed = true
                 finalizeIfComplete(connection)
             }
-            notifyClientClosed(remotePort)
+            // A normal SOCKS reply/EOF must be allowed to drain through the
+            // JSch reader. Closing the paired socket immediately can discard
+            // bytes already written (for example, the 05 FF auth rejection).
+            // Abort the JSch side only for forced teardown/error paths where
+            // the reader may otherwise remain blocked indefinitely.
+            if (requiresForwardedSocketAbort(reason)) notifyClientClosed(remotePort)
         }
+    }
+
+    private fun requiresForwardedSocketAbort(reason: CloseReason?): Boolean = when (reason) {
+        CloseReason.HANDSHAKE_TIMEOUT,
+        CloseReason.DNS_TIMEOUT,
+        CloseReason.CONNECT_TIMEOUT,
+        CloseReason.READ_ERROR,
+        CloseReason.WRITE_ERROR,
+        CloseReason.HALF_CLOSE_ERROR,
+        CloseReason.HALF_CLOSE_TIMEOUT,
+        CloseReason.WRITE_STALL,
+        CloseReason.GENERATION_SHUTDOWN,
+        CloseReason.INTERNAL_ERROR,
+        CloseReason.WORKER_REJECTED -> true
+        CloseReason.NEGOTIATION_ENDED,
+        CloseReason.DNS_FAILED,
+        CloseReason.CONNECT_FAILED,
+        CloseReason.NORMAL_EOF,
+        null -> false
     }
 
     private fun finalizeIfComplete(connection: Connection) {
