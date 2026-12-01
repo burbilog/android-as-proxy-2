@@ -15,17 +15,16 @@ on:
 
 # Never check out PR code or consume its artifacts in this privileged workflow.
 # The notifications environment must allow only the master branch.
-# Serialize workflow_run notifications. GitHub keeps only the newest pending
-# run, so it performs the final repository-wide active-run check.
-concurrency:
-  group: aap2-ci-notifications-${{ github.event_name }}
-  cancel-in-progress: false
-
+# The notification job is serialized below; skipped non-PR events must not
+# occupy the concurrency slot or replace a pending PR notification.
 permissions:
   actions: read
 
 jobs:
   notify:
+    concurrency:
+      group: aap2-ci-notifications-${{ github.event_name }}
+      cancel-in-progress: false
     if: >-
       github.ref == 'refs/heads/master' &&
       (github.event_name == 'workflow_dispatch' ||
