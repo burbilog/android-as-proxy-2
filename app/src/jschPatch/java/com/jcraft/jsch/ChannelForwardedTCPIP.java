@@ -47,6 +47,8 @@ public class ChannelForwardedTCPIP extends Channel {
   private static final long HALF_CLOSE_WAIT_MS = 180_000L;
 
   private Socket socket = null;
+  // Monotonic activity marker for the direction that remains open after EOF.
+  private volatile long lastRemoteDataNs = System.nanoTime();
   private ForwardedTCPIPDaemon daemon = null;
   private Config config = null;
 
@@ -111,10 +113,11 @@ public class ChannelForwardedTCPIP extends Channel {
           // SSH channel EOF closes only this direction. Keep the channel open
           // for data in the opposite direction until remote EOF or owner close.
           if (socket instanceof CloseAwareSocket) {
-            long deadline = System.nanoTime() + HALF_CLOSE_WAIT_MS * 1_000_000L;
+            lastRemoteDataNs = System.nanoTime();
             synchronized (this) {
               while (thread != null && !close && !eof_remote && !socket.isClosed()) {
-                long remaining = deadline - System.nanoTime();
+                long idle = System.nanoTime() - lastRemoteDataNs;
+                long remaining = HALF_CLOSE_WAIT_MS * 1_000_000L - idle;
                 if (remaining <= 0L) {
                   break;
                 }
@@ -165,6 +168,19 @@ public class ChannelForwardedTCPIP extends Channel {
     }
     synchronized (this) {
       notifyAll();
+    }
+  }
+
+  @Override
+  void write(byte[] data, int offset, int length) throws java.io.IOException {
+    super.write(data, offset, length);
+    if (length > 0) {
+      synchronized (this) {
+        // Refresh the idle budget only after bytes have reached the local
+        // forwarded socket. Long-running half-closed transfers stay alive.
+        lastRemoteDataNs = System.nanoTime();
+        notifyAll();
+      }
     }
   }
 
