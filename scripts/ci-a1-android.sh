@@ -23,6 +23,10 @@ adb install -r app/build/outputs/apk/androidTest/github/debug/app-github-debug-a
 # the disposable CI emulator before the first Activity launch so the system
 # permission dialog cannot steal the Compose test's initial window.
 SDK_LEVEL=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+NETWORK_FILE="/tmp/aap2-network-transitions-${SDK_LEVEL}.jsonl"
+NETWORK_MONITOR_FILE="/tmp/aap2-network-monitor-${SDK_LEVEL}.jsonl"
+: > "$NETWORK_FILE"
+: > "$NETWORK_MONITOR_FILE"
 if [ "$SDK_LEVEL" -ge 33 ]; then
   adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 fi
@@ -146,14 +150,21 @@ restore_device_idle() {
   adb shell am set-inactive --user 0 "$PKG" false >/dev/null 2>&1 || true
 }
 
+restore_network_state() {
+  adb shell cmd connectivity airplane-mode disable >/dev/null 2>&1 || true
+  adb shell svc wifi enable >/dev/null 2>&1 || true
+  adb shell svc data enable >/dev/null 2>&1 || true
+}
+
 cleanup() {
+  restore_network_state || true
   restore_device_idle || true
   clear_blackhole || true
   if [ "${FAULT_ADB_ROOT:-0}" = 1 ]; then
     timeout 30 adb unroot >/dev/null 2>&1 || true
   fi
   # Release either instrumentation process on earlier failure.
-  adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-ui-verified-go; touch files/a1-ci-ui-release; touch files/a1-ci-release-test; touch files/a1-ci-release-upgrade-test; touch files/a1-ci-release-disconnect-test'" \
+  adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-ui-verified-go; touch files/a1-ci-ui-release; touch files/a1-ci-release-test; touch files/a1-ci-release-upgrade-test; touch files/a1-ci-release-disconnect-test; touch files/a1-ci-network-monitor-release'" \
     >/dev/null 2>&1 || true
   if [ -n "${WATCH_PID:-}" ]; then kill "$WATCH_PID" >/dev/null 2>&1 || true; fi
   if [ -n "${CHAOS_PID:-}" ]; then kill "$CHAOS_PID" >/dev/null 2>&1 || true; fi
@@ -501,6 +512,233 @@ read_process_metrics() {
   printf '%s' "$output"
 }
 
+network_snapshot() {
+  local output
+  output=$(timeout 5 adb shell -T "run-as $PKG cat files/a1-ci-network-snapshot-current.json" |
+    tr -d '\r') || return 1
+  python3 - "$output" <<'PY' >/dev/null || return 1
+import json, sys, time
+try:
+    item = json.loads(sys.argv[1])
+    if abs(time.time() * 1000 - item["wall_ms"]) > 120_000:
+        raise ValueError("network monitor snapshot is stale")
+except Exception as exc:
+    print("A1 invalid/stale structured network snapshot: " + str(exc), file=sys.stderr)
+    raise SystemExit(1)
+PY
+  printf '%s' "$output"
+}
+
+network_kind() {
+  python3 - "$1" <<'PY'
+import json, sys
+item = json.loads(sys.argv[1])
+for name in ("wifi", "cellular", "ethernet", "vpn"):
+    if item.get("transport_" + name):
+        print(name)
+        raise SystemExit(0)
+print("none" if not item.get("network_present") else "other")
+PY
+}
+
+network_attempts() {
+  python3 - "$1" <<'PY'
+import json, sys
+print(int(json.loads(sys.argv[1])["process_attempts"]))
+PY
+}
+
+network_generation() {
+  python3 - "$1" <<'PY'
+import json, sys
+value = json.loads(sys.argv[1]).get("generation_id")
+print("" if value is None else int(value))
+PY
+}
+
+network_retirement_reason() {
+  python3 - "$1" <<'PY'
+import json, sys
+print(json.loads(sys.argv[1]).get("last_retirement_reason") or "")
+PY
+}
+
+network_retirement_generation() {
+  python3 - "$1" <<'PY'
+import json, sys
+value = json.loads(sys.argv[1]).get("last_retirement_generation")
+print("" if value is None else int(value))
+PY
+}
+
+network_airplane_mode() {
+  python3 - "$1" <<'PY'
+import json, sys
+print("true" if json.loads(sys.argv[1]).get("airplane_mode") else "false")
+PY
+}
+
+network_sample() {
+  local label="$1" snapshot parent child parent_metrics child_metrics
+  snapshot=$(network_snapshot) || return 1
+  parent=$(process_pid "$PKG") || return 1
+  single_pid "$parent" || {
+    echo "A1 expected one parent process during network test, got '$parent'" >&2
+    return 1
+  }
+  [ "$parent" = "$NETWORK_PARENT_PID" ] || {
+    echo "A1 parent process changed during network test: expected $NETWORK_PARENT_PID got $parent" >&2
+    return 1
+  }
+  parent_metrics=$(read_process_metrics "$parent") || return 1
+  child=$(process_pid "$PKG.transport") || return 1
+  if [ -n "$child" ]; then
+    single_pid "$child" || {
+      echo "A1 overlapping transport child processes during network test: $child" >&2
+      return 1
+    }
+    child_metrics=$(read_process_metrics "$child" 2>/dev/null || printf 'gone')
+  else
+    child_metrics=absent
+  fi
+  python3 - "$snapshot" "$label" "$parent" "$parent_metrics" "$child" "$child_metrics" >> "$NETWORK_FILE" <<'PY'
+import json, sys
+item = json.loads(sys.argv[1])
+item["host_label"] = sys.argv[2]
+item["parent_pid"] = int(sys.argv[3])
+item["parent_rss_threads_fds"] = sys.argv[4]
+item["child_pid"] = int(sys.argv[5]) if sys.argv[5] else None
+item["child_rss_threads_fds"] = sys.argv[6]
+print(json.dumps(item, sort_keys=True, separators=(",", ":")))
+PY
+  printf '%s' "$snapshot"
+}
+
+wait_network_kind() {
+  local expected="$1" timeout_seconds="${2:-120}" label="${3:-network_kind}"
+  local deadline=$((SECONDS + timeout_seconds)) snapshot kind
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    snapshot=$(network_snapshot) || return 1
+    kind=$(network_kind "$snapshot")
+    if [ "$kind" = "$expected" ]; then
+      network_sample "$label" >/dev/null || return 1
+      return 0
+    fi
+    sleep 1
+  done
+  echo "A1 network kind timeout: expected=$expected actual=$kind snapshot=$snapshot" >&2
+  return 1
+}
+
+wait_network_retired() {
+  local previous_generation="$1" timeout_seconds="${2:-60}" label="${3:-network_retired}"
+  local deadline=$((SECONDS + timeout_seconds)) snapshot reason generation
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    snapshot=$(network_snapshot) || return 1
+    reason=$(network_retirement_reason "$snapshot")
+    generation=$(network_retirement_generation "$snapshot")
+    if [ "$reason" = NETWORK ] && [ "$generation" = "$previous_generation" ]; then
+      network_sample "$label" >/dev/null || return 1
+      return 0
+    fi
+    sleep 1
+  done
+  echo "A1 network loss did not retire the expected generation with NETWORK reason: previous=$previous_generation snapshot=$snapshot" >&2
+  return 1
+}
+
+wait_payload_after_network() {
+  local label="$1" before_attempts="$2" timeout_seconds="${3:-120}"
+  local started=$SECONDS deadline=$((SECONDS + timeout_seconds)) snapshot attempts
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if payload_ok; then
+      snapshot=$(network_sample "$label") || return 1
+      attempts=$(network_attempts "$snapshot")
+      if [ "$attempts" -le "$before_attempts" ]; then
+        echo "A1 payload returned without a new transport attempt: before=$before_attempts after=$attempts" >&2
+        return 1
+      fi
+      echo "A1 network payload recovered label=$label recovery_seconds=$((SECONDS - started)) attempts=$before_attempts->$attempts"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "A1 network payload recovery timed out label=$label" >&2
+  return 1
+}
+
+run_airplane_outage() {
+  local duration="$1" label="$2" baseline_kind="$3"
+  local before before_attempts before_generation snapshot kind airplane
+  local deadline remaining chunk elapsed attempts_end attempts_delta
+  before=$(network_sample "${label}_before") || return 1
+  before_attempts=$(network_attempts "$before")
+  before_generation=$(network_generation "$before")
+  [ -n "$before_generation" ] || {
+    echo "A1 no live transport generation before $label" >&2
+    return 1
+  }
+
+  if ! adb shell cmd connectivity airplane-mode enable >/dev/null; then
+    echo "A1 could not enable airplane mode for $label" >&2
+    return 1
+  fi
+  deadline=$((SECONDS + 60))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    snapshot=$(network_snapshot) || return 1
+    kind=$(network_kind "$snapshot")
+    airplane=$(network_airplane_mode "$snapshot")
+    if [ "$kind" = none ] && [ "$airplane" = true ]; then break; fi
+    sleep 1
+  done
+  if [ "$kind" != none ] || [ "$airplane" != true ]; then
+    echo "A1 airplane mode did not remove the active network for $label: kind=$kind airplane=$airplane snapshot=$snapshot" >&2
+    return 1
+  fi
+  network_sample "${label}_network_lost" >/dev/null || return 1
+  wait_network_retired "$before_generation" 60 "${label}_child_retired" || return 1
+  if payload_ok; then
+    echo "A1 SOCKS5 payload remained available during airplane-mode outage $label" >&2
+    return 1
+  fi
+
+  remaining="$duration"
+  elapsed=0
+  while [ "$remaining" -gt 0 ]; do
+    chunk=60
+    [ "$remaining" -lt "$chunk" ] && chunk="$remaining"
+    sleep "$chunk"
+    elapsed=$((elapsed + chunk))
+    remaining=$((remaining - chunk))
+    snapshot=$(network_snapshot) || return 1
+    kind=$(network_kind "$snapshot")
+    airplane=$(network_airplane_mode "$snapshot")
+    if [ "$kind" != none ] || [ "$airplane" != true ]; then
+      echo "A1 network returned during airplane outage $label at ${elapsed}s: kind=$kind airplane=$airplane" >&2
+      return 1
+    fi
+    network_sample "${label}_outage_${elapsed}s" >/dev/null || return 1
+    assert_parent_unchanged || return 1
+  done
+
+  snapshot=$(network_sample "${label}_outage_end") || return 1
+  attempts_end=$(network_attempts "$snapshot")
+  attempts_delta=$((attempts_end - before_attempts))
+  if [ "$duration" -ge 1800 ] && [ "$attempts_delta" -gt 25 ]; then
+    echo "A1 retry loop was not bounded during 30-minute outage: attempts=$attempts_delta" >&2
+    return 1
+  fi
+
+  if ! adb shell cmd connectivity airplane-mode disable >/dev/null; then
+    echo "A1 could not disable airplane mode after $label" >&2
+    return 1
+  fi
+  wait_network_kind "$baseline_kind" 120 "${label}_network_restored" || return 1
+  wait_payload_after_network "${label}_payload_restored" "$attempts_end" 120 || return 1
+  echo "A1 PASS: airplane outage label=$label duration=${duration}s child_attempts_during_outage=$attempts_delta"
+}
+
+
 capture_thread_inventory() {
   local cycle="$1" role="$2" pid="$3" raw tid name captured=0
   raw=$(timeout 5 adb shell -T "for t in /proc/$pid/task/[0-9]*; do [ -r \"\$t/comm\" ] || continue; tid=\${t##*/}; name=\$(cat \"\$t/comm\" 2>/dev/null); printf '%s|%s\n' \"\$tid\" \"\$name\"; done") || return 1
@@ -761,7 +999,7 @@ wait "$TEST_PID"
 # A fake direct receiver callback exercises the negative guard: a manual
 # Disconnect must survive any later MY_PACKAGE_REPLACED broadcast.
 # This test explicitly reconnects at the end for the subsequent boot gate.
-run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" 360 &
+run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" 3600 &
 TEST_PID=$!
 # Wait for the test to actually stop and reconnect the service before curl.
 # Without this handshake, the host could curl through the OLD listener
@@ -895,7 +1133,193 @@ assert_parent_unchanged || doze_fail 'A1 app process changed after Doze recovery
 echo "A1 PASS: Doze/App Standby recovery_seconds=$((SECONDS - STARTED)) payload_during_idle=$IDLE_PAYLOAD child=$DOZE_CHILD->$DOZE_CHILD_AFTER"
 
 adb shell -T "run-as $PKG touch files/a1-ci-release-disconnect-test"
+
+# The same a1_3b instrumentation method now records structured network
+# snapshots; do not finish it or Android may terminate the app/FGS process.
+restore_network_state
+NETWORK_READY=0
+for i in $(seq 1 120); do
+  if adb shell -T "run-as $PKG test -f files/a1-ci-network-monitor-ready" >/dev/null 2>&1; then
+    NETWORK_READY=1
+    break
+  fi
+  if ! kill -0 "$TEST_PID" 2>/dev/null; then
+    echo 'A1 network snapshot monitor exited before readiness' >&2
+    exit 1
+  fi
+  sleep 1
+done
+[ "$NETWORK_READY" = 1 ] || {
+  echo 'A1 network snapshot instrumentation did not become ready' >&2
+  exit 1
+}
+
+NETWORK_PARENT_PID=$(process_pid "$PKG") || exit 1
+single_pid "$NETWORK_PARENT_PID" || {
+  echo "A1 expected one parent process before network transitions, got '$NETWORK_PARENT_PID'" >&2
+  exit 1
+}
+PARENT_PID="$NETWORK_PARENT_PID"
+BASE_SNAPSHOT=$(network_snapshot) || exit 1
+BASE_KIND=$(network_kind "$BASE_SNAPSHOT")
+case "$BASE_KIND" in
+  wifi|cellular|ethernet|vpn) ;;
+  *)
+    echo "A1 no usable default network before transition test: $BASE_SNAPSHOT" >&2
+    exit 1
+    ;;
+esac
+network_sample "baseline" >/dev/null || exit 1
+payload_ok || {
+  echo 'A1 baseline SOCKS5 payload failed before network transitions' >&2
+  exit 1
+}
+BASE_ATTEMPTS=$(network_attempts "$BASE_SNAPSHOT")
+BASE_GENERATION=$(network_generation "$BASE_SNAPSHOT")
+[ -n "$BASE_GENERATION" ] || {
+  echo 'A1 no live child generation before network transitions' >&2
+  exit 1
+}
+echo "A1 network baseline transport=$BASE_KIND generation=$BASE_GENERATION"
+
+CELLULAR_AVAILABLE=0
+if [ "$BASE_KIND" = wifi ]; then
+  adb shell svc data enable >/dev/null 2>&1 || true
+  if ! adb shell svc wifi disable >/dev/null; then
+    echo 'A1 could not disable Wi-Fi for the handover test' >&2
+    exit 1
+  fi
+  NETWORK_KIND=''
+  NONE_STREAK=0
+  DEADLINE=$((SECONDS + 60))
+  while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    SNAPSHOT=$(network_snapshot) || exit 1
+    NETWORK_KIND=$(network_kind "$SNAPSHOT")
+    case "$NETWORK_KIND" in
+      cellular|ethernet|vpn|other) break ;;
+      none)
+        NONE_STREAK=$((NONE_STREAK + 1))
+        [ "$NONE_STREAK" -ge 30 ] && break
+        ;;
+      *) NONE_STREAK=0 ;;
+    esac
+    sleep 1
+  done
+  case "$NETWORK_KIND" in
+    cellular)
+      CELLULAR_AVAILABLE=1
+      wait_network_retired "$BASE_GENERATION" 60 "wifi_to_cellular_child_retired" || exit 1
+      wait_payload_after_network "wifi_to_cellular_payload" "$BASE_ATTEMPTS" 120 || exit 1
+      CELL_SNAPSHOT=$(network_snapshot) || exit 1
+      CELL_ATTEMPTS=$(network_attempts "$CELL_SNAPSHOT")
+      CELL_GENERATION=$(network_generation "$CELL_SNAPSHOT")
+      adb shell svc wifi enable >/dev/null || exit 1
+      wait_network_kind wifi 120 "cellular_to_wifi_network" || exit 1
+      wait_network_retired "$CELL_GENERATION" 60 "cellular_to_wifi_child_retired" || exit 1
+      wait_payload_after_network "cellular_to_wifi_payload" "$CELL_ATTEMPTS" 120 || exit 1
+      ;;
+    none)
+      network_sample "wifi_network_lost_no_cellular" >/dev/null || exit 1
+      wait_network_retired "$BASE_GENERATION" 60 "wifi_child_retired_no_cellular" || exit 1
+      if payload_ok; then
+        echo 'A1 SOCKS5 payload remained available after Wi-Fi loss without cellular fallback' >&2
+        exit 1
+      fi
+      echo 'A1 INFO: emulator has no cellular default network; Wi-Fi loss/recovery tested, cellular handover unsupported'
+      adb shell svc wifi enable >/dev/null || exit 1
+      wait_network_kind wifi 120 "wifi_network_restored" || exit 1
+      wait_payload_after_network "wifi_payload_restored" "$BASE_ATTEMPTS" 120 || exit 1
+      ;;
+    ethernet|vpn|other)
+      echo "A1 UNSUPPORTED: Wi-Fi disable changed the default to $NETWORK_KIND; no genuine Wi-Fi/mobile handover can be claimed"
+      network_sample "wifi_toggle_other_transport" >/dev/null || exit 1
+      adb shell svc wifi enable >/dev/null || exit 1
+      wait_network_kind wifi 120 "wifi_network_restored" || exit 1
+      ;;
+    *)
+      echo "A1 Wi-Fi disable did not change the default network: $NETWORK_KIND" >&2
+      exit 1
+      ;;
+  esac
+elif [ "$BASE_KIND" = cellular ]; then
+  CELLULAR_AVAILABLE=1
+  adb shell svc wifi disable >/dev/null 2>&1 || true
+  wait_network_kind cellular 60 "cellular_default_confirmed" || exit 1
+else
+  echo "A1 UNSUPPORTED: emulator default transport is $BASE_KIND; Wi-Fi/mobile radio handover is unavailable"
+fi
+
+if [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = cellular ]; then
+  CELL_GENERATION="$BASE_GENERATION"
+  CELL_ATTEMPTS="$BASE_ATTEMPTS"
+  if ! adb shell svc data disable >/dev/null; then
+    echo 'A1 could not disable mobile data on the cellular default network' >&2
+    exit 1
+  fi
+  wait_network_kind none 60 "cellular_data_disabled" || exit 1
+  wait_network_retired "$CELL_GENERATION" 60 "cellular_child_retired" || exit 1
+  if payload_ok; then
+    echo 'A1 SOCKS5 payload remained available after mobile data was disabled' >&2
+    exit 1
+  fi
+  adb shell svc data enable >/dev/null || exit 1
+  wait_network_kind cellular 120 "cellular_data_restored" || exit 1
+  wait_payload_after_network "cellular_payload_restored" "$CELL_ATTEMPTS" 120 || exit 1
+  echo 'A1 PASS: cellular data loss and recovery'
+elif [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = wifi ]; then
+  # The Wi-Fi -> cellular -> Wi-Fi handover above exercised both active paths.
+  echo 'A1 PASS: Wi-Fi/cellular default-network handover and return'
+else
+  echo 'A1 UNSUPPORTED: emulator exposes no validated cellular default path'
+fi
+
+restore_network_state
+RESTORED_KIND=''
+DEADLINE=$((SECONDS + 120))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+  RESTORED_SNAPSHOT=$(network_snapshot) || exit 1
+  RESTORED_KIND=$(network_kind "$RESTORED_SNAPSHOT")
+  if [[ "$RESTORED_KIND" == wifi || "$RESTORED_KIND" == cellular ||
+        "$RESTORED_KIND" == ethernet || "$RESTORED_KIND" == vpn ]] && payload_ok; then
+    break
+  fi
+  sleep 1
+done
+[[ "$RESTORED_KIND" == wifi || "$RESTORED_KIND" == cellular ||
+   "$RESTORED_KIND" == ethernet || "$RESTORED_KIND" == vpn ]] && payload_ok || {
+  echo "A1 SOCKS5 payload did not recover after radio-state restoration: kind=$RESTORED_KIND" >&2
+  exit 1
+}
+BASE_KIND="$RESTORED_KIND"
+BASE_SNAPSHOT=$(network_sample "network_baseline_restored") || exit 1
+BASE_ATTEMPTS=$(network_attempts "$BASE_SNAPSHOT")
+BASE_GENERATION=$(network_generation "$BASE_SNAPSHOT")
+[ -n "$BASE_GENERATION" ] || exit 1
+
+# Real Android network loss, distinct from the TCP blackhole above. The
+# monitor records default-network capabilities, parent/child resource counts,
+# process attempts and the parent-owned retry delay throughout each outage.
+run_airplane_outage 30 "airplane-30s" "$BASE_KIND" || exit 1
+run_airplane_outage 300 "airplane-5m" "$BASE_KIND" || exit 1
+run_airplane_outage 1800 "airplane-30m" "$BASE_KIND" || exit 1
+
+# Release the monitor only after all network restoration checks have passed.
+adb shell -T "run-as $PKG touch files/a1-ci-network-monitor-release"
 wait "$TEST_PID"
+adb shell -T "run-as $PKG cat files/a1-ci-network-snapshots.jsonl" > "$NETWORK_MONITOR_FILE"
+python3 - "$NETWORK_MONITOR_FILE" <<'PY'
+import json, sys
+items = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+delays = [int(item["retry_delay_ms"]) for item in items if item.get("retry_delay_ms") is not None]
+if not items:
+    raise SystemExit("A1 network monitor produced no structured samples")
+if any(delay > 120_000 for delay in delays):
+    raise SystemExit("A1 retry delay exceeded the 120-second cap")
+if 120_000 not in delays:
+    raise SystemExit("A1 30-minute outage did not exercise the 120-second retry cap")
+print("A1 PASS: network monitor samples={} max_retry_delay_ms={}".format(len(items), max(delays or [0])))
+PY
+
 # A real FBE cold reboot: test no user unlock and no adb reverse repair.
 # Clear old process logs so the child-process Direct Boot marker is unambiguous.
 adb logcat -c
