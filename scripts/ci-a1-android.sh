@@ -139,7 +139,14 @@ clear_blackhole() {
   fi
 }
 
+# Always restore forced Doze and App Standby state, including early failures.
+restore_device_idle() {
+  adb shell dumpsys deviceidle unforce >/dev/null 2>&1 || true
+  adb shell am set-inactive "$PKG" false >/dev/null 2>&1 || true
+}
+
 cleanup() {
+  restore_device_idle || true
   clear_blackhole || true
   if [ "${FAULT_ADB_ROOT:-0}" = 1 ]; then
     timeout 30 adb unroot >/dev/null 2>&1 || true
@@ -679,6 +686,769 @@ if ! await_replacement_payload "$OLD_CHILD"; then
   exit 1
 fi
 echo "A1 PASS: TCP blackhole recovery_seconds=$((SECONDS - STARTED))"
+
+# Exercise the real foreground supervisor through forced deep Doze and App
+# Standby. The emulator state is verified, then restored even on test failure.
+# No Activity, instrumentation runner, Connect action or manual app interaction
+# is used to recover the tunnel.
+restore_device_idle
+DOZE_PARENT=$(process_pid "$PKG")
+DOZE_CHILD=$(process_pid "$PKG.transport")
+single_pid "$DOZE_PARENT"
+single_pid "$DOZE_CHILD"
+assert_parent_unchanged
+payload_ok
+
+if ! adb shell dumpsys deviceidle force-idle; then
+  echo 'A1 could not force Android into deep Doze' >&2
+  adb shell dumpsys deviceidle >&2 || true
+  exit 1
+fi
+if ! adb shell am set-inactive "$PKG" true; then
+  echo 'A1 could not set the AAP2 package inactive' >&2
+  adb shell dumpsys deviceidle >&2 || true
+  exit 1
+fi
+
+DEEP_STATE=''
+for i in $(seq 1 20); do
+  DEEP_STATE=$(adb shell dumpsys deviceidle get deep | tr -d '\r' | tail -1)
+  if [[ "$DEEP_STATE" == IDLE || "$DEEP_STATE" == IDLE_MAINTENANCE ]]; then
+    break
+  fi
+  sleep 1
+done
+INACTIVE_STATE=$(adb shell am get-inactive "$PKG" | tr -d '\r')
+if [[ "$DEEP_STATE" != IDLE && "$DEEP_STATE" != IDLE_MAINTENANCE ]] ||
+   ! grep -Eiq '(^|:[[:space:]]*)true
+python3 "$ROOT/scripts/rc3-chaos.py" serve > /tmp/aap2-rc3-target.jsonl 2>&1 &
+CHAOS_PID=$!
+for i in $(seq 1 20); do
+  grep -q '"event": "target_ready"' /tmp/aap2-rc3-target.jsonl && break
+  sleep 0.2
+done
+grep -q '"event": "target_ready"' /tmp/aap2-rc3-target.jsonl
+if ! python3 "$ROOT/scripts/rc3-chaos.py" run --port "$PORT" --target 10.0.2.2 \
+    --seed 20261129 --rounds 20 --concurrency 16 --settle 5; then
+  echo 'RC3 capacity/workload regression: capture evidence before recovery' >&2
+  sudo aap2ctl list --json >&2 || true
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  sudo ss -lntp | grep ":$PORT" >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+echo 'RC3 PASS: baseline and recovered 64 greeting/relay capacity after seeded mixed traffic'
+
+# R14 is a release gate: both directional EOF cases must pass through the
+# real Android JSch reverse-forward channel and the controlled target.
+if ! python3 "$ROOT/scripts/rc3-chaos.py" half-close --port "$PORT" --target 10.0.2.2; then
+  echo 'RC3 R14 half-close failed; capture evidence before recovery' >&2
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+TARGET_EVIDENCE=0
+for i in $(seq 1 50); do
+  if python3 - /tmp/aap2-rc3-target.jsonl <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1]) as source:
+    modes = {row['mode'] for row in map(json.loads, source)
+             if row['event'] == 'target_verified'}
+assert modes == {'client_first', 'target_first'}, modes
+PY
+  then
+    TARGET_EVIDENCE=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$TARGET_EVIDENCE" != 1 ]; then
+  echo 'RC3 R14 target-side evidence missing for one or both directions' >&2
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+echo 'RC3 R14 PASS: both half-close directions verified at client and target'
+kill "$CHAOS_PID"
+wait "$CHAOS_PID" || true
+CHAOS_PID=
+
+
+
+run_test a1_3_inPlaceSignedApkUpgradePreservesKeystoreAndPin &
+TEST_PID=$!
+SUCCESS=0
+for i in $(seq 1 30); do
+  BODY=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 SOCKS5 failed after signed APK update' >&2; exit 1; }
+echo 'A1 PASS: signed in-place APK update kept Keystore, host pin, SSH and SOCKS5'
+adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-release-upgrade-test'"
+wait "$TEST_PID"
+
+# A fake direct receiver callback exercises the negative guard: a manual
+# Disconnect must survive any later MY_PACKAGE_REPLACED broadcast.
+# This test explicitly reconnects at the end for the subsequent boot gate.
+run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect &
+TEST_PID=$!
+# Wait for the test to actually stop and reconnect the service before curl.
+# Without this handshake, the host could curl through the OLD listener
+# before the negative test has even run. The RC2 SSH fault/retry tests
+# execute in this same instrumented (stopped-service) window.
+READY=0
+for i in $(seq 1 90); do
+  if adb shell -T "run-as $PKG test -f files/a1-ci-manual-reconnect-ready" >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 1
+done
+[ "$READY" = 1 ] || { echo 'A1 manual reconnect never reported ready' >&2; exit 1; }
+SUCCESS=0
+for i in $(seq 1 25); do
+  BODY=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 manually reconnected SOCKS5 not usable' >&2; exit 1; }
+adb shell -T "run-as $PKG touch files/a1-ci-release-disconnect-test"
+wait "$TEST_PID"
+echo 'A1 PASS: explicit Disconnect suppresses update auto-restart; explicit Connect resumes'
+
+# A real FBE cold reboot: test no user unlock and no adb reverse repair.
+# Clear old process logs so the child-process Direct Boot marker is unambiguous.
+adb logcat -c
+adb shell locksettings set-pin --user 0 2468
+adb reboot
+timeout 180 adb wait-for-device
+BOOTED=0
+for i in $(seq 1 120); do
+  if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then BOOTED=1; break; fi
+  sleep 1
+done
+[ "$BOOTED" = 1 ] || { echo 'Android cold boot did not finish' >&2; exit 1; }
+USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
+[ "$USER_STATE" = RUNNING_LOCKED ] ||
+  { echo "User not locked before first unlock: $USER_STATE" >&2; exit 1; }
+
+# The debug receiver is declared in :transport, not the main process.
+# It signs with the existing key during LOCKED_BOOT_COMPLETED and never creates one.
+TRANSPORT_BOOT=0
+for i in $(seq 1 30); do
+  LOGS=$(adb logcat -d -s AAP2-TRANSPORT-P0)
+  if grep -q 'DIRECT_BOOT_KEYSTORE_FAILED' <<<"$LOGS"; then
+    echo 'Transport child cannot use the existing Keystore identity before unlock' >&2
+    echo "$LOGS" >&2
+    exit 1
+  fi
+  if grep -q 'DIRECT_BOOT_KEYSTORE_OK' <<<"$LOGS"; then
+    TRANSPORT_BOOT=1
+    break
+  fi
+  sleep 1
+done
+[ "$TRANSPORT_BOOT" = 1 ] || {
+  echo 'No transport-process Direct Boot Keystore result before unlock' >&2
+  adb logcat -d -s AAP2-TRANSPORT-P0 >&2
+  exit 1
+}
+echo 'A1 PASS: :transport process used the existing Keystore identity before first unlock'
+
+SUCCESS=0
+for i in $(seq 1 50); do
+  USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
+  [ "$USER_STATE" = RUNNING_LOCKED ] ||
+    { echo "User unlocked during Direct Boot test: $USER_STATE" >&2; exit 1; }
+  BODY=$(curl --noproxy '' --silent --max-time 4 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 2
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 SOCKS5 failed before first unlock' >&2; exit 1; }
+echo 'A1 PASS: cold reboot pre-unlock Keystore SSH -R / SOCKS5 / HTTP'
+
+sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" revoke
+sleep 2
+if curl --noproxy '' --silent --max-time 3 \
+   --proxy "socks5h://127.0.0.1:$PORT" \
+   http://10.0.2.2:18887/ >/dev/null 2>&1; then
+  echo 'A1 ERROR: transport survived server revoke' >&2
+  exit 1
+fi
+echo "A1 PASS: server revoke killed Android reverse SOCKS listener"
+
+# Both instrumentation sessions already finished; revoke tested last.
+ <<<"$INACTIVE_STATE"; then
+  echo "A1 Doze/App Standby state was not applied: deep=$DEEP_STATE inactive=$INACTIVE_STATE" >&2
+  adb shell dumpsys deviceidle >&2 || true
+  restore_device_idle
+  exit 1
+fi
+
+# Keep both restrictions active beyond the SSH keepalive timeout window.
+sleep 60
+DEEP_AFTER_WAIT=$(adb shell dumpsys deviceidle get deep | tr -d '\r' | tail -1)
+INACTIVE_AFTER_WAIT=$(adb shell am get-inactive "$PKG" | tr -d '\r')
+if [[ "$DEEP_AFTER_WAIT" != IDLE && "$DEEP_AFTER_WAIT" != IDLE_MAINTENANCE ]] ||
+   ! grep -Eiq '(^|:[[:space:]]*)true
+python3 "$ROOT/scripts/rc3-chaos.py" serve > /tmp/aap2-rc3-target.jsonl 2>&1 &
+CHAOS_PID=$!
+for i in $(seq 1 20); do
+  grep -q '"event": "target_ready"' /tmp/aap2-rc3-target.jsonl && break
+  sleep 0.2
+done
+grep -q '"event": "target_ready"' /tmp/aap2-rc3-target.jsonl
+if ! python3 "$ROOT/scripts/rc3-chaos.py" run --port "$PORT" --target 10.0.2.2 \
+    --seed 20261129 --rounds 20 --concurrency 16 --settle 5; then
+  echo 'RC3 capacity/workload regression: capture evidence before recovery' >&2
+  sudo aap2ctl list --json >&2 || true
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  sudo ss -lntp | grep ":$PORT" >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+echo 'RC3 PASS: baseline and recovered 64 greeting/relay capacity after seeded mixed traffic'
+
+# R14 is a release gate: both directional EOF cases must pass through the
+# real Android JSch reverse-forward channel and the controlled target.
+if ! python3 "$ROOT/scripts/rc3-chaos.py" half-close --port "$PORT" --target 10.0.2.2; then
+  echo 'RC3 R14 half-close failed; capture evidence before recovery' >&2
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+TARGET_EVIDENCE=0
+for i in $(seq 1 50); do
+  if python3 - /tmp/aap2-rc3-target.jsonl <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1]) as source:
+    modes = {row['mode'] for row in map(json.loads, source)
+             if row['event'] == 'target_verified'}
+assert modes == {'client_first', 'target_first'}, modes
+PY
+  then
+    TARGET_EVIDENCE=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$TARGET_EVIDENCE" != 1 ]; then
+  echo 'RC3 R14 target-side evidence missing for one or both directions' >&2
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+echo 'RC3 R14 PASS: both half-close directions verified at client and target'
+kill "$CHAOS_PID"
+wait "$CHAOS_PID" || true
+CHAOS_PID=
+
+
+
+run_test a1_3_inPlaceSignedApkUpgradePreservesKeystoreAndPin &
+TEST_PID=$!
+SUCCESS=0
+for i in $(seq 1 30); do
+  BODY=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 SOCKS5 failed after signed APK update' >&2; exit 1; }
+echo 'A1 PASS: signed in-place APK update kept Keystore, host pin, SSH and SOCKS5'
+adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-release-upgrade-test'"
+wait "$TEST_PID"
+
+# A fake direct receiver callback exercises the negative guard: a manual
+# Disconnect must survive any later MY_PACKAGE_REPLACED broadcast.
+# This test explicitly reconnects at the end for the subsequent boot gate.
+run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect &
+TEST_PID=$!
+# Wait for the test to actually stop and reconnect the service before curl.
+# Without this handshake, the host could curl through the OLD listener
+# before the negative test has even run. The RC2 SSH fault/retry tests
+# execute in this same instrumented (stopped-service) window.
+READY=0
+for i in $(seq 1 90); do
+  if adb shell -T "run-as $PKG test -f files/a1-ci-manual-reconnect-ready" >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 1
+done
+[ "$READY" = 1 ] || { echo 'A1 manual reconnect never reported ready' >&2; exit 1; }
+SUCCESS=0
+for i in $(seq 1 25); do
+  BODY=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 manually reconnected SOCKS5 not usable' >&2; exit 1; }
+adb shell -T "run-as $PKG touch files/a1-ci-release-disconnect-test"
+wait "$TEST_PID"
+echo 'A1 PASS: explicit Disconnect suppresses update auto-restart; explicit Connect resumes'
+
+# A real FBE cold reboot: test no user unlock and no adb reverse repair.
+# Clear old process logs so the child-process Direct Boot marker is unambiguous.
+adb logcat -c
+adb shell locksettings set-pin --user 0 2468
+adb reboot
+timeout 180 adb wait-for-device
+BOOTED=0
+for i in $(seq 1 120); do
+  if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then BOOTED=1; break; fi
+  sleep 1
+done
+[ "$BOOTED" = 1 ] || { echo 'Android cold boot did not finish' >&2; exit 1; }
+USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
+[ "$USER_STATE" = RUNNING_LOCKED ] ||
+  { echo "User not locked before first unlock: $USER_STATE" >&2; exit 1; }
+
+# The debug receiver is declared in :transport, not the main process.
+# It signs with the existing key during LOCKED_BOOT_COMPLETED and never creates one.
+TRANSPORT_BOOT=0
+for i in $(seq 1 30); do
+  LOGS=$(adb logcat -d -s AAP2-TRANSPORT-P0)
+  if grep -q 'DIRECT_BOOT_KEYSTORE_FAILED' <<<"$LOGS"; then
+    echo 'Transport child cannot use the existing Keystore identity before unlock' >&2
+    echo "$LOGS" >&2
+    exit 1
+  fi
+  if grep -q 'DIRECT_BOOT_KEYSTORE_OK' <<<"$LOGS"; then
+    TRANSPORT_BOOT=1
+    break
+  fi
+  sleep 1
+done
+[ "$TRANSPORT_BOOT" = 1 ] || {
+  echo 'No transport-process Direct Boot Keystore result before unlock' >&2
+  adb logcat -d -s AAP2-TRANSPORT-P0 >&2
+  exit 1
+}
+echo 'A1 PASS: :transport process used the existing Keystore identity before first unlock'
+
+SUCCESS=0
+for i in $(seq 1 50); do
+  USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
+  [ "$USER_STATE" = RUNNING_LOCKED ] ||
+    { echo "User unlocked during Direct Boot test: $USER_STATE" >&2; exit 1; }
+  BODY=$(curl --noproxy '' --silent --max-time 4 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 2
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 SOCKS5 failed before first unlock' >&2; exit 1; }
+echo 'A1 PASS: cold reboot pre-unlock Keystore SSH -R / SOCKS5 / HTTP'
+
+sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" revoke
+sleep 2
+if curl --noproxy '' --silent --max-time 3 \
+   --proxy "socks5h://127.0.0.1:$PORT" \
+   http://10.0.2.2:18887/ >/dev/null 2>&1; then
+  echo 'A1 ERROR: transport survived server revoke' >&2
+  exit 1
+fi
+echo "A1 PASS: server revoke killed Android reverse SOCKS listener"
+
+# Both instrumentation sessions already finished; revoke tested last.
+ <<<"$INACTIVE_AFTER_WAIT"; then
+  echo "A1 Doze/App Standby did not remain active: deep=$DEEP_AFTER_WAIT inactive=$INACTIVE_AFTER_WAIT" >&2
+  adb shell dumpsys deviceidle >&2 || true
+  restore_device_idle
+  exit 1
+fi
+
+if payload_ok; then
+  IDLE_PAYLOAD=available
+else
+  IDLE_PAYLOAD=unavailable
+fi
+
+# Unforce deep idle and clear App Standby before requiring end-to-end recovery.
+STARTED=$SECONDS
+restore_device_idle
+RESTORED_DEEP=''
+RESTORED_INACTIVE=''
+for i in $(seq 1 20); do
+  RESTORED_DEEP=$(adb shell dumpsys deviceidle get deep | tr -d '\r' | tail -1)
+  RESTORED_INACTIVE=$(adb shell am get-inactive "$PKG" | tr -d '\r')
+  if [[ "$RESTORED_DEEP" != IDLE && "$RESTORED_DEEP" != IDLE_MAINTENANCE ]] &&
+     grep -Eiq '(^|:[[:space:]]*)false
+python3 "$ROOT/scripts/rc3-chaos.py" serve > /tmp/aap2-rc3-target.jsonl 2>&1 &
+CHAOS_PID=$!
+for i in $(seq 1 20); do
+  grep -q '"event": "target_ready"' /tmp/aap2-rc3-target.jsonl && break
+  sleep 0.2
+done
+grep -q '"event": "target_ready"' /tmp/aap2-rc3-target.jsonl
+if ! python3 "$ROOT/scripts/rc3-chaos.py" run --port "$PORT" --target 10.0.2.2 \
+    --seed 20261129 --rounds 20 --concurrency 16 --settle 5; then
+  echo 'RC3 capacity/workload regression: capture evidence before recovery' >&2
+  sudo aap2ctl list --json >&2 || true
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  sudo ss -lntp | grep ":$PORT" >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+echo 'RC3 PASS: baseline and recovered 64 greeting/relay capacity after seeded mixed traffic'
+
+# R14 is a release gate: both directional EOF cases must pass through the
+# real Android JSch reverse-forward channel and the controlled target.
+if ! python3 "$ROOT/scripts/rc3-chaos.py" half-close --port "$PORT" --target 10.0.2.2; then
+  echo 'RC3 R14 half-close failed; capture evidence before recovery' >&2
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+TARGET_EVIDENCE=0
+for i in $(seq 1 50); do
+  if python3 - /tmp/aap2-rc3-target.jsonl <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1]) as source:
+    modes = {row['mode'] for row in map(json.loads, source)
+             if row['event'] == 'target_verified'}
+assert modes == {'client_first', 'target_first'}, modes
+PY
+  then
+    TARGET_EVIDENCE=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$TARGET_EVIDENCE" != 1 ]; then
+  echo 'RC3 R14 target-side evidence missing for one or both directions' >&2
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+echo 'RC3 R14 PASS: both half-close directions verified at client and target'
+kill "$CHAOS_PID"
+wait "$CHAOS_PID" || true
+CHAOS_PID=
+
+
+
+run_test a1_3_inPlaceSignedApkUpgradePreservesKeystoreAndPin &
+TEST_PID=$!
+SUCCESS=0
+for i in $(seq 1 30); do
+  BODY=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 SOCKS5 failed after signed APK update' >&2; exit 1; }
+echo 'A1 PASS: signed in-place APK update kept Keystore, host pin, SSH and SOCKS5'
+adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-release-upgrade-test'"
+wait "$TEST_PID"
+
+# A fake direct receiver callback exercises the negative guard: a manual
+# Disconnect must survive any later MY_PACKAGE_REPLACED broadcast.
+# This test explicitly reconnects at the end for the subsequent boot gate.
+run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect &
+TEST_PID=$!
+# Wait for the test to actually stop and reconnect the service before curl.
+# Without this handshake, the host could curl through the OLD listener
+# before the negative test has even run. The RC2 SSH fault/retry tests
+# execute in this same instrumented (stopped-service) window.
+READY=0
+for i in $(seq 1 90); do
+  if adb shell -T "run-as $PKG test -f files/a1-ci-manual-reconnect-ready" >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 1
+done
+[ "$READY" = 1 ] || { echo 'A1 manual reconnect never reported ready' >&2; exit 1; }
+SUCCESS=0
+for i in $(seq 1 25); do
+  BODY=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 manually reconnected SOCKS5 not usable' >&2; exit 1; }
+adb shell -T "run-as $PKG touch files/a1-ci-release-disconnect-test"
+wait "$TEST_PID"
+echo 'A1 PASS: explicit Disconnect suppresses update auto-restart; explicit Connect resumes'
+
+# A real FBE cold reboot: test no user unlock and no adb reverse repair.
+# Clear old process logs so the child-process Direct Boot marker is unambiguous.
+adb logcat -c
+adb shell locksettings set-pin --user 0 2468
+adb reboot
+timeout 180 adb wait-for-device
+BOOTED=0
+for i in $(seq 1 120); do
+  if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then BOOTED=1; break; fi
+  sleep 1
+done
+[ "$BOOTED" = 1 ] || { echo 'Android cold boot did not finish' >&2; exit 1; }
+USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
+[ "$USER_STATE" = RUNNING_LOCKED ] ||
+  { echo "User not locked before first unlock: $USER_STATE" >&2; exit 1; }
+
+# The debug receiver is declared in :transport, not the main process.
+# It signs with the existing key during LOCKED_BOOT_COMPLETED and never creates one.
+TRANSPORT_BOOT=0
+for i in $(seq 1 30); do
+  LOGS=$(adb logcat -d -s AAP2-TRANSPORT-P0)
+  if grep -q 'DIRECT_BOOT_KEYSTORE_FAILED' <<<"$LOGS"; then
+    echo 'Transport child cannot use the existing Keystore identity before unlock' >&2
+    echo "$LOGS" >&2
+    exit 1
+  fi
+  if grep -q 'DIRECT_BOOT_KEYSTORE_OK' <<<"$LOGS"; then
+    TRANSPORT_BOOT=1
+    break
+  fi
+  sleep 1
+done
+[ "$TRANSPORT_BOOT" = 1 ] || {
+  echo 'No transport-process Direct Boot Keystore result before unlock' >&2
+  adb logcat -d -s AAP2-TRANSPORT-P0 >&2
+  exit 1
+}
+echo 'A1 PASS: :transport process used the existing Keystore identity before first unlock'
+
+SUCCESS=0
+for i in $(seq 1 50); do
+  USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
+  [ "$USER_STATE" = RUNNING_LOCKED ] ||
+    { echo "User unlocked during Direct Boot test: $USER_STATE" >&2; exit 1; }
+  BODY=$(curl --noproxy '' --silent --max-time 4 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 2
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 SOCKS5 failed before first unlock' >&2; exit 1; }
+echo 'A1 PASS: cold reboot pre-unlock Keystore SSH -R / SOCKS5 / HTTP'
+
+sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" revoke
+sleep 2
+if curl --noproxy '' --silent --max-time 3 \
+   --proxy "socks5h://127.0.0.1:$PORT" \
+   http://10.0.2.2:18887/ >/dev/null 2>&1; then
+  echo 'A1 ERROR: transport survived server revoke' >&2
+  exit 1
+fi
+echo "A1 PASS: server revoke killed Android reverse SOCKS listener"
+
+# Both instrumentation sessions already finished; revoke tested last.
+ <<<"$RESTORED_INACTIVE"; then
+    break
+  fi
+  sleep 1
+done
+if [[ "$RESTORED_DEEP" == IDLE || "$RESTORED_DEEP" == IDLE_MAINTENANCE ]] ||
+   ! grep -Eiq '(^|:[[:space:]]*)false
+python3 "$ROOT/scripts/rc3-chaos.py" serve > /tmp/aap2-rc3-target.jsonl 2>&1 &
+CHAOS_PID=$!
+for i in $(seq 1 20); do
+  grep -q '"event": "target_ready"' /tmp/aap2-rc3-target.jsonl && break
+  sleep 0.2
+done
+grep -q '"event": "target_ready"' /tmp/aap2-rc3-target.jsonl
+if ! python3 "$ROOT/scripts/rc3-chaos.py" run --port "$PORT" --target 10.0.2.2 \
+    --seed 20261129 --rounds 20 --concurrency 16 --settle 5; then
+  echo 'RC3 capacity/workload regression: capture evidence before recovery' >&2
+  sudo aap2ctl list --json >&2 || true
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  sudo ss -lntp | grep ":$PORT" >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+echo 'RC3 PASS: baseline and recovered 64 greeting/relay capacity after seeded mixed traffic'
+
+# R14 is a release gate: both directional EOF cases must pass through the
+# real Android JSch reverse-forward channel and the controlled target.
+if ! python3 "$ROOT/scripts/rc3-chaos.py" half-close --port "$PORT" --target 10.0.2.2; then
+  echo 'RC3 R14 half-close failed; capture evidence before recovery' >&2
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+TARGET_EVIDENCE=0
+for i in $(seq 1 50); do
+  if python3 - /tmp/aap2-rc3-target.jsonl <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1]) as source:
+    modes = {row['mode'] for row in map(json.loads, source)
+             if row['event'] == 'target_verified'}
+assert modes == {'client_first', 'target_first'}, modes
+PY
+  then
+    TARGET_EVIDENCE=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$TARGET_EVIDENCE" != 1 ]; then
+  echo 'RC3 R14 target-side evidence missing for one or both directions' >&2
+  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+  exit 1
+fi
+echo 'RC3 R14 PASS: both half-close directions verified at client and target'
+kill "$CHAOS_PID"
+wait "$CHAOS_PID" || true
+CHAOS_PID=
+
+
+
+run_test a1_3_inPlaceSignedApkUpgradePreservesKeystoreAndPin &
+TEST_PID=$!
+SUCCESS=0
+for i in $(seq 1 30); do
+  BODY=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 SOCKS5 failed after signed APK update' >&2; exit 1; }
+echo 'A1 PASS: signed in-place APK update kept Keystore, host pin, SSH and SOCKS5'
+adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-release-upgrade-test'"
+wait "$TEST_PID"
+
+# A fake direct receiver callback exercises the negative guard: a manual
+# Disconnect must survive any later MY_PACKAGE_REPLACED broadcast.
+# This test explicitly reconnects at the end for the subsequent boot gate.
+run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect &
+TEST_PID=$!
+# Wait for the test to actually stop and reconnect the service before curl.
+# Without this handshake, the host could curl through the OLD listener
+# before the negative test has even run. The RC2 SSH fault/retry tests
+# execute in this same instrumented (stopped-service) window.
+READY=0
+for i in $(seq 1 90); do
+  if adb shell -T "run-as $PKG test -f files/a1-ci-manual-reconnect-ready" >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 1
+done
+[ "$READY" = 1 ] || { echo 'A1 manual reconnect never reported ready' >&2; exit 1; }
+SUCCESS=0
+for i in $(seq 1 25); do
+  BODY=$(curl --noproxy '' --silent --max-time 3 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 manually reconnected SOCKS5 not usable' >&2; exit 1; }
+adb shell -T "run-as $PKG touch files/a1-ci-release-disconnect-test"
+wait "$TEST_PID"
+echo 'A1 PASS: explicit Disconnect suppresses update auto-restart; explicit Connect resumes'
+
+# A real FBE cold reboot: test no user unlock and no adb reverse repair.
+# Clear old process logs so the child-process Direct Boot marker is unambiguous.
+adb logcat -c
+adb shell locksettings set-pin --user 0 2468
+adb reboot
+timeout 180 adb wait-for-device
+BOOTED=0
+for i in $(seq 1 120); do
+  if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then BOOTED=1; break; fi
+  sleep 1
+done
+[ "$BOOTED" = 1 ] || { echo 'Android cold boot did not finish' >&2; exit 1; }
+USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
+[ "$USER_STATE" = RUNNING_LOCKED ] ||
+  { echo "User not locked before first unlock: $USER_STATE" >&2; exit 1; }
+
+# The debug receiver is declared in :transport, not the main process.
+# It signs with the existing key during LOCKED_BOOT_COMPLETED and never creates one.
+TRANSPORT_BOOT=0
+for i in $(seq 1 30); do
+  LOGS=$(adb logcat -d -s AAP2-TRANSPORT-P0)
+  if grep -q 'DIRECT_BOOT_KEYSTORE_FAILED' <<<"$LOGS"; then
+    echo 'Transport child cannot use the existing Keystore identity before unlock' >&2
+    echo "$LOGS" >&2
+    exit 1
+  fi
+  if grep -q 'DIRECT_BOOT_KEYSTORE_OK' <<<"$LOGS"; then
+    TRANSPORT_BOOT=1
+    break
+  fi
+  sleep 1
+done
+[ "$TRANSPORT_BOOT" = 1 ] || {
+  echo 'No transport-process Direct Boot Keystore result before unlock' >&2
+  adb logcat -d -s AAP2-TRANSPORT-P0 >&2
+  exit 1
+}
+echo 'A1 PASS: :transport process used the existing Keystore identity before first unlock'
+
+SUCCESS=0
+for i in $(seq 1 50); do
+  USER_STATE=$(adb shell am get-started-user-state 0 | tr -d '\r')
+  [ "$USER_STATE" = RUNNING_LOCKED ] ||
+    { echo "User unlocked during Direct Boot test: $USER_STATE" >&2; exit 1; }
+  BODY=$(curl --noproxy '' --silent --max-time 4 \
+    --proxy "socks5h://127.0.0.1:$PORT" \
+    http://10.0.2.2:18887/ 2>/dev/null || true)
+  if [ "$BODY" = "AAP2-A1-E2E-OK" ]; then SUCCESS=1; break; fi
+  sleep 2
+done
+[ "$SUCCESS" = 1 ] || { echo 'A1 SOCKS5 failed before first unlock' >&2; exit 1; }
+echo 'A1 PASS: cold reboot pre-unlock Keystore SSH -R / SOCKS5 / HTTP'
+
+sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" revoke
+sleep 2
+if curl --noproxy '' --silent --max-time 3 \
+   --proxy "socks5h://127.0.0.1:$PORT" \
+   http://10.0.2.2:18887/ >/dev/null 2>&1; then
+  echo 'A1 ERROR: transport survived server revoke' >&2
+  exit 1
+fi
+echo "A1 PASS: server revoke killed Android reverse SOCKS listener"
+
+# Both instrumentation sessions already finished; revoke tested last.
+ <<<"$RESTORED_INACTIVE"; then
+  echo "A1 could not restore Doze/App Standby state: deep=$RESTORED_DEEP inactive=$RESTORED_INACTIVE" >&2
+  adb shell dumpsys deviceidle >&2 || true
+  exit 1
+fi
+
+SUCCESS=0
+DEADLINE=$((SECONDS + 120))
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+  assert_parent_unchanged
+  if payload_ok; then SUCCESS=1; break; fi
+  sleep 1
+done
+[ "$SUCCESS" = 1 ] || {
+  echo 'A1 Doze/App Standby recovery FAILED: no SOCKS5 CONNECT + HTTP payload after leaving idle' >&2
+  adb shell ps -A | grep "$PKG" >&2 || true
+  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
+  adb shell dumpsys deviceidle >&2 || true
+  exit 1
+}
+DOZE_CHILD_AFTER=$(process_pid "$PKG.transport")
+single_pid "$DOZE_CHILD_AFTER"
+assert_parent_unchanged
+echo "A1 PASS: Doze/App Standby recovery_seconds=$((SECONDS - STARTED)) payload_during_idle=$IDLE_PAYLOAD child=$DOZE_CHILD->$DOZE_CHILD_AFTER"
+
 # Controlled synthetic payload service; no public Internet dependency.
 python3 "$ROOT/scripts/rc3-chaos.py" serve > /tmp/aap2-rc3-target.jsonl 2>&1 &
 CHAOS_PID=$!
