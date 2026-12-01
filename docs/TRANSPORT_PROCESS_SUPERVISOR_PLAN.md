@@ -593,3 +593,102 @@ This work is complete only when:
 - physical acceptance and CI results are recorded accurately.
 
 No PR merge, APK build publication, release, server configuration change or production device reset is authorized by this plan alone.
+
+
+## 9. Current reliability work and acceptance matrix (2026-12-01)
+
+This section supersedes earlier summary figures where they differ. The source of truth for the latest emulator evidence is GitHub Actions run [46598809765](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765), on commit `33462683d1fa50809af787a5c7e396229d2c8a3c). All six workflows associated with that commit completed successfully: Android build, A1 API 30/34 E2E, S1 doctor/integration and S2 integration/Debian 13 gates.
+
+### 9.1 Latest confirmed CI evidence
+
+The Android build [46598809761](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809761) successfully ran `:app:compileJschPatch`, `:app:patchedJschJar`, GitHub/F-Droid APK assembly and both unit-test variants.
+
+The A1 E2E run [46598809765](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765) passed on Android API 30 and API 34, including the real OpenSSH reverse-forward/SOCKS data path and R14 half-close in both directions. Target-side evidence was present for client-first and target-first.
+
+| Measurement | API 30 | API 34 |
+| --- | ---: | ---: |
+| SIGKILL/replacement cycles | 25/25 | 25/25 |
+| Recovery after each SIGKILL | 12–13 s | 12–13 s |
+| Parent RSS, baseline → maximum | 114,288 → 121,708 KiB | 108,000 → 109,412 KiB |
+| Parent RSS delta | +7,420 KiB (+7.25 MiB) | +1,412 KiB (+1.38 MiB) |
+| Parent threads, baseline → maximum | 23 → 24 | 22 → 24 |
+| Parent FDs, baseline → maximum | 56 → 56 | 79 → 79 |
+| Child RSS, baseline → maximum | 113,168 → 113,576 KiB | 106,744 → 106,744 KiB |
+| Child threads, baseline → maximum | 35 → 35 | 35 → 35 |
+| Child FDs, baseline → maximum | 53 → 53 | 75 → 75 |
+
+**Correction to earlier informal summaries:** the approximately 7.4 MiB Parent RSS increase is on API 30, not API 34. API 34 increased by approximately 1.4 MiB in this run. The API 34 parent thread count was 22 at baseline and reached a high-water mark of 24; API 30 was 23 → 24. The previous 25-cycle summary did not record thread names/IDs or the final thread count separately, so it cannot establish which threads account for the high-water mark or whether they later exit. Do not describe either RSS increase as a leak or as a plateau without longer time-series evidence.
+
+The existing churn CSV already records parent and child RSS, thread count and FD count at baseline and after every replacement. The current summary checks only thread/FD high-water bounds; it does not yet calculate RSS trend/plateau or retain per-thread identities. These are explicit additions to the 100-cycle run.
+
+Other confirmed results on both APIs:
+- the original child retired during TCP blackhole in 45–46 seconds; SOCKS payload recovered 11–12 seconds after connectivity was restored;
+- mixed traffic restored all 64 greeting and all 64 relay slots;
+- signed in-place APK update preserved Keystore identity, pinned host key and live SOCKS;
+- explicit Disconnect suppressed update auto-restart and explicit Connect resumed;
+- Direct Boot used the existing Keystore identity before first unlock;
+- server-side revoke terminated the Android reverse SOCKS listener;
+- both real reverse-forward half-close directions passed with target-side verification.
+
+The per-API churn artifacts are attached to the A1 run:
+- [API 30 metrics artifact](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765/artifacts/15464245457)
+- [API 34 metrics artifact](https://github.com/burbilog/android-as-proxy-2/actions/runs/46598809765/artifacts/15462664478)
+
+### 9.2 Approved remaining work — execute in this order
+
+| Step | Work | Status |
+| --- | --- | --- |
+| 0 | Record the actual 3346268 CI evidence and correct the RSS/API attribution in this plan | PASS — this update |
+| 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | NOT RUN |
+| 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | NOT IMPLEMENTED |
+| 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | NOT IMPLEMENTED |
+| 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | NOT IMPLEMENTED |
+| 3 | Run a multi-hour unattended soak, targeting 24 hours, with scheduled blackhole, network changes, Doze and SIGKILL plus resource/time-series collection | NOT RUN |
+| 4 | Physically validate Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including real Doze, suspend/resume and OEM battery-optimization behavior | NOT RUN |
+| 5 | Final reliability review and update of acceptance evidence; keep PR #60 Draft until all applicable gates pass | NOT RUN |
+
+### 9.3 Test requirements and safety boundaries
+
+**100-cycle process churn**
+- Capture one row per generation, including baseline and every replacement, with parent/child PID, VmRSS, thread count and FD count.
+- Also capture parent thread IDs and `/proc/<pid>/task/<tid>/comm` names at baseline, whenever the thread set changes, and at the end. Record first/last-seen cycle so persistent and transient threads can be distinguished.
+- Report end-of-run values separately from high-water values. A maximum of 24 threads alone does not prove that 24 remain alive.
+- Analyse RSS in fixed windows and by per-cycle slope. The acceptance question is whether growth settles into a plateau after warm-up, not merely whether the final value is below an arbitrary memory cap. Preserve raw CSV and thread inventories for review.
+- Keep the existing thread/FD high-water tripwires; do not increase connection, thread or FD limits to make a test pass.
+
+**Doze and App Standby**
+- Enter idle with `dumpsys deviceidle force-idle`, apply App Standby with `am set-inactive <package> true`, and verify actual device-idle/app-standby state using structured `dumpsys` output.
+- Leave idle using `dumpsys deviceidle unforce`; clear App Standby using `am set-inactive <package> false`. Always restore device state in a shell trap/finally path, including failed tests.
+- Verify recovery of a real SOCKS CONNECT plus payload after the device is allowed to run again. A process or listening socket alone is not a pass.
+- Do not claim uninterrupted SSH operation while Android has suspended CPU execution. The required behavior is automatic recovery after execution/network availability returns, without opening the UI or pressing Connect.
+
+**Network loss and transitions**
+- Exercise available emulator Wi-Fi/mobile paths and airplane-mode transitions, while recording the actual active network/capabilities rather than assuming that a toggle changed the route.
+- Exercise controlled complete loss of the SSH path for 30 seconds, 5 minutes and 30 minutes. Distinguish interface/network loss from a TCP blackhole; record which fault was injected.
+- Measure time from restored connectivity to successful SOCKS CONNECT/payload. Capture child generations, retry/backoff events and parent/child resource counts. No overlapping children or resource growth is acceptable.
+- If the emulator image cannot provide a genuine Wi-Fi/mobile handover, mark that subcase unsupported in emulator evidence; do not label a host-side firewall blackhole as a radio/network handover. Cover the genuine handover on physical devices.
+
+**Memory pressure and child death**
+- Send trim-memory levels supported by the Android API and record the callback/trim response where observable.
+- Separately kill only the exact disposable `:transport` child in the emulator to model process eviction. Label this as LMK-like fault injection, not a genuine kernel LMK event.
+- Verify the parent survives, observes Binder death, respects its retry/backoff policy, starts no overlapping generation and restores real SOCKS payload.
+- During a prolonged network failure, verify child retries are not a tight loop and that restart frequency is bounded by the parent-owned policy.
+
+**Soak**
+- Use a deterministic, documented fault schedule and monotonic timestamps. Include blackhole, network transitions/loss, Doze/standby and child death at spaced intervals.
+- Retain periodic parent/child RSS, thread, FD, process-generation and retry/backoff snapshots, plus end-to-end SOCKS checks.
+- Report the tested duration and any gaps honestly. A multi-hour run is useful interim evidence; the 24-hour target remains open until actually completed.
+- Do not clear/re-enroll, revoke or otherwise destroy a test state merely to make the soak continue. Preserve diagnostics first.
+
+**Physical acceptance**
+- Use disposable enrollment and controlled server/targets; do not disturb an enrolled production phone.
+- Record OEM, Android build, battery-optimization state, app standby bucket, Doze state, network type, screen/power state, recovery latency and process/resource metrics.
+- Test both stock Android Doze and the vendor's own background/battery restrictions. ADB-forced emulator results do not substitute for this gate.
+
+### 9.4 JSch patch isolation
+
+Keep the workaround limited to the replacement `ChannelForwardedTCPIP` class. Continue compiling it separately against the pinned mwiede/JSch 2.28.8 artifact and packaging it with the remaining untouched upstream classes. Do not turn this into a general JSch fork, modify unrelated upstream classes, or expand the patch to solve unrelated defects.
+
+The patch must remain removable as one isolated unit: when an upstream mwiede/jsch release fixes the same half-close behavior and passes the real R14 regression, remove the replacement source and packaging override and return to the upstream dependency. Do not remove the patch based only on an issue being filed or a fix being merged; require a released upstream artifact and passing AAP2 regression tests. The separate upstream issue is being prepared outside this implementation task and is not assumed to exist or be accepted yet.
+
+No functionality expansion, release, PR merge, production device mutation or server configuration change is authorized by these reliability tests.
