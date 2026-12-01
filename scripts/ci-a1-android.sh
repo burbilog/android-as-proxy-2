@@ -493,6 +493,31 @@ read_process_metrics() {
   printf '%s' "$output"
 }
 
+capture_thread_inventory() {
+  local cycle="$1" role="$2" pid="$3" raw tid name captured=0
+  raw=$(timeout 5 adb shell -T "for t in /proc/$pid/task/[0-9]*; do [ -r \"\$t/comm\" ] || continue; tid=\${t##*/}; name=\$(cat \"\$t/comm\" 2>/dev/null); printf '%s|%s\\n' \"\$tid\" \"\$name\"; done") || return 1
+  raw=$(tr -d '\\r' <<<"$raw")
+  while IFS='|' read -r tid name; do
+    [[ "$tid" =~ ^[0-9]+$ ]] || continue
+    printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$cycle" "$role" "$pid" "$tid" "$name" >> "$THREADS_FILE"
+    captured=$((captured + 1))
+  done <<<"$raw"
+  [ "$captured" -gt 0 ]
+}
+
+capture_memory_snapshot() {
+  local cycle="$1" role="$2" pid="$3"
+  {
+    printf '\\n=== cycle=%s process=%s pid=%s ===\\n' "$cycle" "$role" "$pid"
+    echo '--- dumpsys meminfo ---'
+    timeout 15 adb shell dumpsys meminfo "$pid" || echo 'dumpsys meminfo unavailable'
+    echo '--- proc status ---'
+    timeout 5 adb shell -T "cat /proc/$pid/status" || echo '/proc status unavailable'
+    echo '--- smaps_rollup ---'
+    timeout 5 adb shell -T "cat /proc/$pid/smaps_rollup" || echo 'smaps_rollup unavailable'
+  } >> "$MEMORY_FILE"
+}
+
 sample_transport_resources() {
   local cycle="$1" child="$2" parent_metrics child_metrics
   assert_parent_unchanged || return 1
@@ -500,8 +525,14 @@ sample_transport_resources() {
   child_metrics=$(read_process_metrics "$child") || return 1
   [ "$(process_pid "$PKG.transport")" = "$child" ] || return 1
   assert_parent_unchanged || return 1
-  printf '%s,%s,%s,%s,%s\n' "$cycle" "$PARENT_PID" \
+  printf '%s,%s,%s,%s,%s\\n' "$cycle" "$PARENT_PID" \
     "$parent_metrics" "$child" "$child_metrics" >> "$METRICS_FILE"
+  capture_thread_inventory "$cycle" parent "$PARENT_PID" || return 1
+  capture_thread_inventory "$cycle" child "$child" || return 1
+  if (( cycle % 25 == 0 )); then
+    capture_memory_snapshot "$cycle" parent "$PARENT_PID" || return 1
+    capture_memory_snapshot "$cycle" child "$child" || return 1
+  fi
 }
 
 # API 30 SELinux rejects a run-as shell signalling the app even with the
@@ -531,7 +562,11 @@ CHURN_CYCLES=${AAP2_TRANSPORT_CHURN_CYCLES:-25}
   }
 METRICS_FILE="/tmp/aap2-transport-churn-${SDK_LEVEL}.csv"
 METRICS_SUMMARY="/tmp/aap2-transport-churn-${SDK_LEVEL}.summary"
+THREADS_FILE="/tmp/aap2-transport-churn-${SDK_LEVEL}.threads.tsv"
+MEMORY_FILE="/tmp/aap2-transport-churn-${SDK_LEVEL}.memory.txt"
 printf 'cycle,parent_pid,parent_rss_kb,parent_threads,parent_fds,child_pid,child_rss_kb,child_threads,child_fds\n' > "$METRICS_FILE"
+printf 'cycle\tprocess\tpid\ttid\tcomm\n' > "$THREADS_FILE"
+: > "$MEMORY_FILE"
 BASE_CHILD=$(process_pid "$PKG.transport")
 single_pid "$BASE_CHILD"
 payload_ok
@@ -571,38 +606,21 @@ for cycle in $(seq 1 "$CHURN_CYCLES"); do
   echo "A1 PASS: live transport SIGKILL cycle=$cycle/$CHURN_CYCLES recovery_seconds=$((SECONDS - STARTED))"
 done
 
-# Summarize high-water marks relative to the warmed-up baseline. RSS deltas
-# are reported for trend analysis; thread/FD growth beyond these tolerances
-# fails the run and leaves the per-generation CSV as an artifact.
-if ! awk -F, '
-NR == 2 {
-  base_pr=$3; base_pt=$4; base_pf=$5
-  base_cr=$7; base_ct=$8; base_cf=$9
-  max_pr=$3; max_pt=$4; max_pf=$5
-  max_cr=$7; max_ct=$8; max_cf=$9
-  next
-}
-NR > 2 {
-  if ($3 > max_pr) max_pr=$3
-  if ($4 > max_pt) max_pt=$4
-  if ($5 > max_pf) max_pf=$5
-  if ($7 > max_cr) max_cr=$7
-  if ($8 > max_ct) max_ct=$8
-  if ($9 > max_cf) max_cf=$9
-}
-END {
-  printf "A1 CHURN SUMMARY cycles=%d parent_rss_kb=%d->%d parent_threads=%d->max%d parent_fds=%d->max%d child_rss_kb=%d->max%d child_threads=%d->max%d child_fds=%d->max%d\n",
-    NR-2, base_pr, max_pr, base_pt, max_pt, base_pf, max_pf,
-    base_cr, max_cr, base_ct, max_ct, base_cf, max_cf
-  if (NR < 3 || max_pt > base_pt+8 || max_pf > base_pf+24 ||
-      max_ct > base_ct+8 || max_cf > base_cf+24) exit 1
-}' "$METRICS_FILE" | tee "$METRICS_SUMMARY"; then
-  echo 'A1 transport churn resource high-water limit exceeded' >&2
+# Report baseline/end/high-water separately. On the explicit 100-cycle run,
+# require the persistent parent RSS trend to plateau after warm-up.
+ANALYZER_ARGS=(--expected-cycles "$CHURN_CYCLES" "$METRICS_FILE")
+if [ "$CHURN_CYCLES" -ge 100 ]; then
+  ANALYZER_ARGS+=(--require-plateau)
+fi
+if ! python3 "$ROOT/scripts/analyze_transport_churn.py" "${ANALYZER_ARGS[@]}" |
+    tee "$METRICS_SUMMARY"; then
+  echo 'A1 transport churn resource/trend acceptance failed' >&2
   cat "$METRICS_FILE" >&2
+  cat "$THREADS_FILE" >&2
   fault_evidence
   exit 1
 fi
-echo "A1 PASS: $CHURN_CYCLES child replacements with bounded parent/child thread and FD high-water marks"
+echo "A1 PASS: $CHURN_CYCLES child replacements; per-cycle process/thread inventory and memory snapshots captured"
 timeout 30 adb unroot
 timeout 30 adb wait-for-device
 [ "$(adb shell id -u | tr -d '\r')" = 2000 ]

@@ -11,6 +11,9 @@ on:
       - 'scripts/test_rc3_chaos.py'
       - '.github/workflows/android-a1-e2e.yml'
   workflow_dispatch:
+  # Dedicated one-shot branch for the explicit 100-cycle reliability run.
+  push:
+    branches: [reliability/transport-100-cycle-*]
 
 permissions:
   contents: read
@@ -53,6 +56,7 @@ jobs:
           sh -n scripts/ci-a1-server.sh
           bash -n scripts/ci-a1-android.sh
           python3 -m unittest discover -s scripts -p test_rc3_chaos.py
+          python3 -m unittest discover -s scripts -p test_transport_churn.py
           ./gradlew --no-daemon :app:assembleGithubDebug :app:assembleGithubDebugAndroidTest
       - name: Install disposable CI SSH/PAM prerequisites
         run: |
@@ -68,8 +72,9 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           AAP2_A1_DISPOSABLE: YES
-          # Full 100-cycle churn soak is manual; PR CI stays bounded at 25 cycles.
-          AAP2_TRANSPORT_CHURN_CYCLES: ${{ github.event_name == 'workflow_dispatch' && '100' || '25' }}
+          # PR CI stays at 25 cycles. Explicit dispatch and the dedicated
+          # reliability branch run 100 cycles with full resource inventories.
+          AAP2_TRANSPORT_CHURN_CYCLES: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/reliability/transport-100-cycle-')) && '100' || '25' }}
         with:
           api-level: ${{ matrix.api-level }}
           target: google_apis
@@ -87,4 +92,6 @@ jobs:
           path: |
             /tmp/aap2-transport-churn-${{ matrix.api-level }}.csv
             /tmp/aap2-transport-churn-${{ matrix.api-level }}.summary
+            /tmp/aap2-transport-churn-${{ matrix.api-level }}.threads.tsv
+            /tmp/aap2-transport-churn-${{ matrix.api-level }}.memory.txt
           if-no-files-found: ignore

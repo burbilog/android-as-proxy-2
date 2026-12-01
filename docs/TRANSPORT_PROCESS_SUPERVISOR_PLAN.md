@@ -609,15 +609,20 @@ The A1 E2E run [46598809765](https://github.com/burbilog/android-as-proxy-2/acti
 | --- | ---: | ---: |
 | SIGKILL/replacement cycles | 25/25 | 25/25 |
 | Recovery after each SIGKILL | 12–13 s | 12–13 s |
-| Parent RSS, baseline → maximum | 114,288 → 121,708 KiB | 108,000 → 109,412 KiB |
-| Parent RSS delta | +7,420 KiB (+7.25 MiB) | +1,412 KiB (+1.38 MiB) |
-| Parent threads, baseline → maximum | 23 → 24 | 22 → 24 |
+| Parent RSS, baseline → end | 114,288 → 121,708 KiB | 108,000 → 108,600 KiB |
+| Parent RSS high-water | 121,708 KiB (+7,420 KiB / +7.25 MiB) | 109,412 KiB (+1,412 KiB / +1.38 MiB) |
+| Parent RSS OLS slope, cycles 0–25 | +301.6 KiB/cycle | −5.3 KiB/cycle |
+| Parent threads, baseline → high-water → end | 23 → 24 → 23 | 22 → 24 → 23 |
 | Parent FDs, baseline → maximum | 56 → 56 | 79 → 79 |
 | Child RSS, baseline → maximum | 113,168 → 113,576 KiB | 106,744 → 106,744 KiB |
 | Child threads, baseline → maximum | 35 → 35 | 35 → 35 |
 | Child FDs, baseline → maximum | 53 → 53 | 75 → 75 |
 
-**Correction to earlier informal summaries:** the approximately 7.4 MiB Parent RSS increase is on API 30, not API 34. API 34 increased by approximately 1.4 MiB in this run. The API 34 parent thread count was 22 at baseline and reached a high-water mark of 24; API 30 was 23 → 24. The previous 25-cycle summary did not record thread names/IDs or the final thread count separately, so it cannot establish which threads account for the high-water mark or whether they later exit. Do not describe either RSS increase as a leak or as a plateau without longer time-series evidence.
+**Correction to earlier informal summaries:** the approximately 7.4 MiB Parent RSS increase is on API 30, not API 34. API 34 increased by approximately 1.4 MiB at its high-water mark, but ended only 600 KiB above baseline. The raw API 30 CSV shows a near-monotonic increase and an OLS slope of approximately +301.6 KiB per replacement over cycles 0–25; this is suspicious and is not evidence of a plateau. API 34's full-run slope was approximately −5.3 KiB/cycle despite short-lived peaks.
+
+The per-cycle thread counts show API 30 at 23 initially, briefly 22 at cycles 4–5, 24 at cycles 7–10, then back to 23 through cycle 25. API 34 starts at 22, reaches 24 at cycles 2–3, then remains at 23 through cycle 25. Thus API 30's high-water increase is transient in the count series; API 34 retains one additional thread relative to its initial baseline. No thread IDs or names were collected, so neither thread can yet be attributed to the supervisor's HandlerThread, Binder pool or another runtime component. The 100-cycle run must identify these threads and their first/last-seen cycles.
+
+The API 30 RSS trend requires investigation. It may reflect retained allocations, allocator/heap expansion or another process-level effect; the current VmRSS-only series cannot distinguish these. The new run will retain periodic dumpsys meminfo, /proc status and smaps_rollup snapshots. Do not label this a confirmed leak or a pass until the breakdown and 100-cycle trend are reviewed.
 
 The existing churn CSV already records parent and child RSS, thread count and FD count at baseline and after every replacement. The current summary checks only thread/FD high-water bounds; it does not yet calculate RSS trend/plateau or retain per-thread identities. These are explicit additions to the 100-cycle run.
 
