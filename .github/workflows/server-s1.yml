@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   doctor-unit:
+    if: github.head_ref != 'test/ntfy-push-delivery-probe'
     runs-on: ubuntu-24.04
     strategy:
       matrix:
@@ -33,3 +34,14 @@ jobs:
           grep -q '^Match Group aap2-enroll' /tmp/aap2-sshd-sample
           grep -q '^Match Group aap2-proxy' /tmp/aap2-sshd-sample
           grep -q 'MANUAL TEMPLATE ONLY' /tmp/aap2-sshd-sample
+
+  notification-probe:
+    if: github.event_name == 'pull_request' && github.head_ref == 'test/ntfy-push-delivery-probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Hold run open for push delivery test
+        run: |
+          echo "Starting 150-second notification aggregation probe."
+          sleep 150
+          echo "Notification aggregation probe complete."
