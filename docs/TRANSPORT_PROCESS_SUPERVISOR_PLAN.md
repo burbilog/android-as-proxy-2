@@ -691,7 +691,7 @@ Per-API raw evidence:
 | --- | --- | --- |
 | 0 | Record the actual 3346268 CI evidence and correct the RSS/API attribution in this plan | PASS — this update |
 | 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | PASS — corrected 100-cycle run #411 (46636211921); both APIs passed the plateau gate; residual PSS observations recorded below |
-| 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | NOT IMPLEMENTED |
+| 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | IN PROGRESS — implementation committed in `072b8696`; A1 run #415 (`46646671043`) is testing API 30 and 34; acceptance pending |
 | 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | NOT IMPLEMENTED |
 | 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | NOT IMPLEMENTED |
 | 3 | Run a multi-hour unattended soak, targeting 24 hours, with scheduled blackhole, network changes, Doze and SIGKILL plus resource/time-series collection | NOT RUN |
@@ -713,6 +713,11 @@ Per-API raw evidence:
 - Leave idle using `dumpsys deviceidle unforce`; clear App Standby using `am set-inactive <package> false`. Always restore device state in a shell trap/finally path, including failed tests.
 - Verify recovery of a real SOCKS CONNECT plus payload after the device is allowed to run again. A process or listening socket alone is not a pass.
 - Do not claim uninterrupted SSH operation while Android has suspended CPU execution. The required behavior is automatic recovery after execution/network availability returns, without opening the UI or pressing Connect.
+
+**Current Doze/App Standby test implementation**
+- The disposable A1 emulator script runs this after instrumentation and explicit Disconnect/Connect tests have exited; it does not launch an Activity or invoke Connect to recover.
+- It records the original parent/child PIDs, forces deep idle and App Standby, verifies both states, holds them for 60 seconds, then unforces/clears them and requires a real SOCKS CONNECT plus HTTP payload within 120 seconds. Parent identity must remain unchanged; child PID is recorded before/after.
+- The shell EXIT trap also clears both forced states, including on early failure. The first CI run that attempted this test had a shell syntax error before emulator execution and is diagnostic only; corrected run #415 is the acceptance run.
 
 **Network loss and transitions**
 - Exercise available emulator Wi-Fi/mobile paths and airplane-mode transitions, while recording the actual active network/capabilities rather than assuming that a toggle changed the route.
