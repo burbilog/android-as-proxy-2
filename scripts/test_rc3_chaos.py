@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import socket
 import threading
+from types import SimpleNamespace
 import unittest
 
 spec = importlib.util.spec_from_file_location("chaos", Path(__file__).with_name("rc3-chaos.py"))
@@ -68,6 +69,64 @@ class TargetTests(unittest.TestCase):
                 return
             time.sleep(0.01)
         self.fail("target did not verify bytes after FIN")
+
+    def test_target_reports_clean_eof_and_peer_acceptance(self):
+        with self.socket():
+            pass
+        import time
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with chaos.LOG_LOCK:
+                rows = [json.loads(line) for line in self.output.getvalue().splitlines()]
+            accepted = [row for row in rows if row.get("event") == "target_accepted"]
+            eof = [row for row in rows if row.get("event") == "target_eof"]
+            if accepted and eof:
+                self.assertEqual(eof[-1]["stage"], "request_first_byte")
+                self.assertEqual(eof[-1]["peer_port"], accepted[-1]["peer_port"])
+                return
+            time.sleep(0.01)
+        self.fail("target did not record accepted connection and clean EOF")
+
+    def test_operation_reports_stage_of_peer_reset(self):
+        class ResetAfterConnect:
+            def __init__(self):
+                self.replies = [
+                    b"\\x05\\x00",
+                    b"\\x05\\x00\\x00\\x01",
+                    b"\\x7f\\x00\\x00\\x01",
+                    b"\\x00\\x00",
+                ]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+            def sendall(self, data):
+                pass
+
+            def recv(self, size):
+                if self.replies:
+                    return self.replies.pop(0)
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+        original = chaos.open_proxy
+        chaos.open_proxy = lambda args: ResetAfterConnect()
+        try:
+            result = chaos.operation(
+                SimpleNamespace(target="127.0.0.1", target_port=1, timeout=1, port=1),
+                15, "echo", 65536, 0.05,
+            )
+        finally:
+            chaos.open_proxy = original
+        self.assertFalse(result)
+        with chaos.LOG_LOCK:
+            rows = [json.loads(line) for line in self.output.getvalue().splitlines()]
+        failure = [row for row in rows if row.get("event") == "operation_end"
+                   and row.get("op") == 15][-1]
+        self.assertEqual(failure["stage"], "echo_receive")
+        self.assertEqual(failure["error_type"], "ConnectionResetError")
 
     def test_exact_rejects_truncated_message(self):
         a, b = socket.socketpair()
