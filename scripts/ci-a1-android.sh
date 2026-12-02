@@ -578,21 +578,6 @@ print("" if value is None else int(value))
 PY
 }
 
-network_retirement_reason() {
-  python3 - "$1" <<'PY'
-import json, sys
-print(json.loads(sys.argv[1]).get("last_retirement_reason") or "")
-PY
-}
-
-network_retirement_generation() {
-  python3 - "$1" <<'PY'
-import json, sys
-value = json.loads(sys.argv[1]).get("last_retirement_generation")
-print("" if value is None else int(value))
-PY
-}
-
 network_airplane_mode() {
   python3 - "$1" <<'PY'
 import json, sys
@@ -674,22 +659,43 @@ wait_network_kind() {
   return 1
 }
 
-# The parent owns the NETWORK cause; STOP is the child generation's
-# generic retirement reason carried by the current IPC protocol.
+# TransportGeneration.id is process-local (normally 1 in a new child).
+# Prove retirement using a fresh parent observation and the old child's PID,
+# not an ID that is reused by successive transport processes.
 wait_network_stopped() {
-  local previous_generation="$1" timeout_seconds="${2:-60}" label="${3:-network_stopped}"
-  local deadline=$((SECONDS + timeout_seconds)) snapshot reason generation
+  local before="$1" old_child="$2" timeout_seconds="$3" label="$4"
+  local deadline=$((SECONDS + timeout_seconds)) snapshot current_child
+  single_pid "$old_child" || return 1
   while [ "$SECONDS" -lt "$deadline" ]; do
     snapshot=$(network_snapshot) || return 1
-    reason=$(network_retirement_reason "$snapshot")
-    generation=$(network_retirement_generation "$snapshot")
-    if [ "$reason" = STOP ] && [ "$generation" = "$previous_generation" ]; then
+    current_child=$(process_pid "$PKG.transport") || return 1
+    if [ -n "$current_child" ] && ! single_pid "$current_child"; then
+      echo "A1 overlapping children during network retirement: $current_child" >&2
+      return 1
+    fi
+    # STOP is the child's generic retirement reason. Its timestamp must
+    # belong to this fault, not an earlier network transition.
+    if [ "$current_child" != "$old_child" ] &&
+       python3 - "$before" "$snapshot" <<'PY' >/dev/null
+import json, sys
+before, current = map(json.loads, sys.argv[1:])
+retired = current.get("last_retirement_wall_ms")
+sys.exit(not (
+    retired is not None
+    and retired > (before.get("last_retirement_wall_ms") or 0)
+    and retired >= before["wall_ms"]
+    and current.get("last_retirement_reason") == "STOP"
+    and current.get("last_retirement_generation") == before["generation_id"]
+    and current["process_attempts"] >= before["process_attempts"]
+))
+PY
+    then
       network_sample "$label" >/dev/null || return 1
       return 0
     fi
     sleep 1
   done
-  echo "A1 network loss did not stop the expected child generation: previous=$previous_generation expected_reason=STOP snapshot=$snapshot" >&2
+  echo "A1 network loss did not retire the expected child: old_pid=$old_child snapshot=$snapshot" >&2
   return 1
 }
 
@@ -770,7 +776,7 @@ wait_payload_after_network() {
 
 run_airplane_outage() {
   local duration="$1" label="$2" baseline_kind="$3"
-  local before before_attempts before_generation snapshot kind airplane
+  local before before_attempts before_generation before_child snapshot kind airplane
   local deadline remaining chunk elapsed attempts_end attempts_delta
   before=$(network_sample "${label}_before") || return 1
   before_attempts=$(network_attempts "$before")
@@ -780,6 +786,8 @@ run_airplane_outage() {
     return 1
   }
 
+  before_child=$(process_pid "$PKG.transport") || return 1
+  single_pid "$before_child" || return 1
   if ! adb shell cmd connectivity airplane-mode enable >/dev/null; then
     echo "A1 could not enable airplane mode for $label" >&2
     return 1
@@ -797,7 +805,7 @@ run_airplane_outage() {
     return 1
   fi
   network_sample "${label}_network_lost" >/dev/null || return 1
-  wait_network_stopped "$before_generation" 60 "${label}_child_retired" || return 1
+  wait_network_stopped "$before" "$before_child" 60 "${label}_child_retired" || return 1
   if payload_ok; then
     echo "A1 SOCKS5 payload remained available during airplane-mode outage $label" >&2
     return 1
@@ -1316,11 +1324,13 @@ PY
 )
 sudo /usr/sbin/sshd -T -C "user=$PROXY_USER,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22224" |
   grep -E '^(clientaliveinterval|clientalivecountmax|tcpkeepalive) '
-network_sample "baseline" >/dev/null || exit 1
 payload_ok || {
   echo 'A1 baseline SOCKS5 payload failed before network transitions' >&2
   exit 1
 }
+BASE_SNAPSHOT=$(network_sample "baseline") || exit 1
+BASE_CHILD_PID=$(process_pid "$PKG.transport") || exit 1
+single_pid "$BASE_CHILD_PID"
 BASE_ATTEMPTS=$(network_attempts "$BASE_SNAPSHOT")
 BASE_GENERATION=$(network_generation "$BASE_SNAPSHOT")
 [ -n "$BASE_GENERATION" ] || {
@@ -1355,19 +1365,20 @@ if [ "$BASE_KIND" = wifi ]; then
   case "$NETWORK_KIND" in
     cellular)
       CELLULAR_AVAILABLE=1
-      wait_network_stopped "$BASE_GENERATION" 60 "wifi_to_cellular_child_retired" || exit 1
+      wait_network_stopped "$BASE_SNAPSHOT" "$BASE_CHILD_PID" 60 "wifi_to_cellular_child_retired" || exit 1
       wait_payload_after_network "wifi_to_cellular_payload" "$BASE_ATTEMPTS" 240 || exit 1
       CELL_SNAPSHOT=$(network_snapshot) || exit 1
       CELL_ATTEMPTS=$(network_attempts "$CELL_SNAPSHOT")
-      CELL_GENERATION=$(network_generation "$CELL_SNAPSHOT")
+      CELL_CHILD_PID=$(process_pid "$PKG.transport") || exit 1
+      single_pid "$CELL_CHILD_PID"
       adb shell svc wifi enable >/dev/null || exit 1
       wait_network_kind wifi 120 "cellular_to_wifi_network" || exit 1
-      wait_network_stopped "$CELL_GENERATION" 60 "cellular_to_wifi_child_retired" || exit 1
+      wait_network_stopped "$CELL_SNAPSHOT" "$CELL_CHILD_PID" 60 "cellular_to_wifi_child_retired" || exit 1
       wait_payload_after_network "cellular_to_wifi_payload" "$CELL_ATTEMPTS" 240 || exit 1
       ;;
     none)
       network_sample "wifi_network_lost_no_cellular" >/dev/null || exit 1
-      wait_network_stopped "$BASE_GENERATION" 60 "wifi_child_retired_no_cellular" || exit 1
+      wait_network_stopped "$BASE_SNAPSHOT" "$BASE_CHILD_PID" 60 "wifi_child_retired_no_cellular" || exit 1
       if payload_ok; then
         echo 'A1 SOCKS5 payload remained available after Wi-Fi loss without cellular fallback' >&2
         exit 1
@@ -1397,14 +1408,16 @@ else
 fi
 
 if [ "$CELLULAR_AVAILABLE" = 1 ] && [ "$BASE_KIND" = cellular ]; then
-  CELL_GENERATION="$BASE_GENERATION"
-  CELL_ATTEMPTS="$BASE_ATTEMPTS"
+  CELL_SNAPSHOT=$(network_snapshot) || exit 1
+  CELL_CHILD_PID=$(process_pid "$PKG.transport") || exit 1
+  single_pid "$CELL_CHILD_PID"
+  CELL_ATTEMPTS=$(network_attempts "$CELL_SNAPSHOT")
   if ! adb shell svc data disable >/dev/null; then
     echo 'A1 could not disable mobile data on the cellular default network' >&2
     exit 1
   fi
   wait_network_kind none 60 "cellular_data_disabled" || exit 1
-  wait_network_stopped "$CELL_GENERATION" 60 "cellular_child_retired" || exit 1
+  wait_network_stopped "$CELL_SNAPSHOT" "$CELL_CHILD_PID" 60 "cellular_child_retired" || exit 1
   if payload_ok; then
     echo 'A1 SOCKS5 payload remained available after mobile data was disabled' >&2
     exit 1
@@ -1489,7 +1502,6 @@ echo 'A1 PASS: trim-memory requests completed; parent and real SOCKS payload sur
 # Start from a healthy generation, with the unchanged supervisor. Do not
 # restart the server or release the instrumentation to achieve recovery.
 LMK_BEFORE=$(network_sample lmk_before) || exit 1
-LMK_ATTEMPTS=$(network_attempts "$LMK_BEFORE")
 LMK_GENERATION=$(network_generation "$LMK_BEFORE")
 [ -n "$LMK_GENERATION" ] || exit 1
 LMK_OLD=$(process_pid "$PKG.transport")
@@ -1528,12 +1540,19 @@ for i in $(seq 1 20); do
   assert_parent_unchanged
   [ "$(process_pid "$PKG.transport")" = "$LMK_NEW" ] || exit 1
   LMK_AFTER=$(network_snapshot) || exit 1
-  if python3 - "$LMK_AFTER" "$LMK_GENERATION" "$LMK_ATTEMPTS" <<'PY' >/dev/null
+  # A new process can reuse the same local generation ID. The shell has
+  # verified the different, stable child PID; the parent counter and fresh
+  # retirement distinguish this attempt even when both IDs are 1.
+  if python3 - "$LMK_BEFORE" "$LMK_AFTER" <<'PY' >/dev/null
 import json, sys
-s = json.loads(sys.argv[1])
-sys.exit(not (s.get("phase") == "READY" and s.get("generation_id") not in (None, int(sys.argv[2]))
-              and s["process_attempts"] == int(sys.argv[3]) + 1
-              and s.get("socks_free") == s.get("socks_limit") == 64))
+before, after = map(json.loads, sys.argv[1:])
+retired = after.get("last_retirement_wall_ms")
+sys.exit(not (after.get("phase") == "READY" and after.get("generation_id") is not None
+              and after["process_attempts"] == before["process_attempts"] + 1
+              and retired is not None
+              and retired > (before.get("last_retirement_wall_ms") or 0)
+              and retired >= before["wall_ms"]
+              and after.get("socks_free") == after.get("socks_limit") == 64))
 PY
   then
     LMK_SETTLED=1
@@ -1541,7 +1560,11 @@ PY
   fi
   sleep 1
 done
-[ "$LMK_SETTLED" = 1 ] || { echo 'A1 LMK-like generation/attempt/slot check failed' >&2; fault_evidence; exit 1; }
+[ "$LMK_SETTLED" = 1 ] || {
+  echo "A1 LMK-like attempt/retirement/slot check failed: before=$LMK_BEFORE after=$LMK_AFTER" >&2
+  fault_evidence
+  exit 1
+}
 # Observe a stable replacement beyond one base retry interval.
 sleep 15
 assert_parent_unchanged
@@ -1597,9 +1620,14 @@ for role in ("parent", "child"):
         raise SystemExit("A1 network resource tripwire: {} base={} max={}".format(role, base, high))
     print("A1 NETWORK RESOURCES {} rss/threads/fds base={} end={} max={}".format(role, base, end, high))
 before, after = by_label["lmk_before"], by_label["lmk_after"]
+retired = after.get("last_retirement_wall_ms")
 if (after["process_attempts"] != before["process_attempts"] + 1
-        or after["generation_id"] == before["generation_id"]
-        or after["phase"] != "READY"):
+        or after["parent_pid"] != before["parent_pid"]
+        or not after["child_pid"] or after["child_pid"] == before["child_pid"]
+        or after.get("generation_id") is None or after["phase"] != "READY"
+        or retired is None or retired <= (before.get("last_retirement_wall_ms") or 0)
+        or retired < before["wall_ms"]
+        or after.get("socks_free") != after.get("socks_limit") or after.get("socks_free") != 64):
     raise SystemExit("A1 LMK-like replacement did not remain stable")
 retries = [r["retry_delay_ms"] for r in monitor
            if before["elapsed_ms"] <= r["elapsed_ms"] <= after["elapsed_ms"]

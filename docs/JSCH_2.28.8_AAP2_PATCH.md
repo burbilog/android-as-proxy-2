@@ -61,3 +61,7 @@ This is emulator evidence only. Physical TC21 / Cruise2 testing, the explicit 10
 ## Intermittent R14 failure — 2026-12-02
 
 At `adf92f8`, API 34 passed the seeded mixed workload and capacity gate; the subsequent client-first half-close returned 2880 of 4096 response bytes, while the target logged request verification, send and shutdown. The opposite direction passed. The API 30 job failed before emulator boot in Gradle dependency resolution. Do not infer that the local patch caused the truncation merely because it was present, or dismiss the failure as emulator noise without evidence. The R14 CI gate now runs 20 independent pairs and retains synthetic TCP metadata and per-case diagnostics. The production patch is unchanged pending localization of the loss.
+
+### Follow-up on the intermittent failure
+
+[Run 46938028338](https://github.com/burbilog/android-as-proxy-2/actions/runs/46938028338) on `7278b73` passed all 20 strict client-first/target-first pairs on each of API 30 and API 34 (80 connections total), with matching target verification and zero kernel drops in the host TCP captures. Neither job completed the full suite because of a later unrelated LMK test assertion that treated a process-local generation ID as globally unique. The earlier R14 truncation remains unexplained; this is positive repeated-test evidence, not a proven fix. Retain strict R14 in subsequent runs and during soak.

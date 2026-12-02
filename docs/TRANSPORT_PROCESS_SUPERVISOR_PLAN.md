@@ -692,8 +692,8 @@ Per-API raw evidence:
 | 0 | Record the actual 3346268 CI evidence and correct the RSS/API attribution in this plan | PASS — this update |
 | 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | PASS — corrected 100-cycle run #411 (46636211921); both APIs passed the plateau gate; residual PSS observations recorded below |
 | 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | PASS — A1 run #424 (`46656380705`), API 30 and 34; both held deep IDLE + App Standby for 60 s and restored real SOCKS5 HTTP payload without UI/Connect in 0–1 s; same child PID |
-| 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | FUNCTIONAL PASS — run 46843223092, both APIs; network-phase FD measurement invalid, resource gate still open |
-| 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | IMPLEMENTED — CI pending; trim callback requests and separate child-only eviction; not real kernel LMK |
+| 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | PASS — functional and valid FD evidence on both APIs in run 46938028338; corrected retirement assertion pending rerun |
+| 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | FUNCTIONAL PASS — run 46938028338: trim and child eviction recovered; false-negative local generation ID assertion corrected, full CI pending |
 | 3 | Run a multi-hour unattended soak, targeting 24 hours, with scheduled blackhole, network changes, Doze and SIGKILL plus resource/time-series collection | NOT RUN |
 | 4 | Physically validate Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including real Doze, suspend/resume and OEM battery-optimization behavior | NOT RUN |
 | 5 | Final reliability review and update of acceptance evidence; keep PR #60 Draft until all applicable gates pass | NOT RUN |
@@ -785,6 +785,33 @@ Raw artifacts: [API 30](https://github.com/burbilog/android-as-proxy-2/actions/r
 A1 run [46875606885](https://github.com/burbilog/android-as-proxy-2/actions/runs/46875606885) on `adf92f8` failed on both APIs for different reasons. API 30 failed in Gradle dependency resolution before emulator boot (multiple existing Maven dependencies could not be resolved). API 34 passed 25 child replacements, blackhole recovery and all 64 slots after mixed traffic, but failed R14 client-first: expected 4096 response bytes, received only 2880 before EOF. Target logged successful request verification, response send and shutdown of its write direction. Target-first passed. The failing point predates the newly added network/FD/LMK phase; neither new gate ran. This is confirmed intermittent data truncation on the tested end-to-end path, not a proven JSch, SOCKS or emulator root cause. Existing passing R14 runs remain historical evidence, not a guarantee of correctness.
 
 The next CI run increases R14 to 20 strict pairs with unique operation IDs, client failure stages and port/timestamp correlation. Host-side TCP sequence/FIN/RST traces and complete synthetic target/client events are retained as artifacts, including on failure. All cases must pass and each must have matching target verification; later successes never erase earlier failures. Host-side packet headers do not alone locate loss inside the emulator. Do not start soak or claim a release gate is green until this anomaly is investigated and FD/LMK validation actually runs. No production transport code changed in this diagnostic follow-up.
+
+**A1 run 46938028338 (commit `7278b73`, 2026-12-02 UTC)**
+
+Both emulator jobs completed the build, 25-cycle churn, blackhole, mixed workload, all 40 strict R14 connections (20 pairs per API), Doze, Wi-Fi/cellular handover, and all three airplane outages. Both reached the new trim/LMK phase. The previously observed intermittent half-close truncation did not recur in these 80 independent connections; the original failure is still unexplained. The TCP trace reported zero kernel capture drops on both APIs.
+
+Raw network artifacts were downloaded and checked, including host-side process samples and the one-second structured monitor:
+
+| Measurement | API 30 | API 34 |
+| --- | ---: | ---: |
+| Parent PID throughout network phase | 15654 | 15453 |
+| Parent RSS base / maximum / last (KiB) | 150220 / 172872 / 152292 | 144348 / 149376 / 147216 |
+| Parent threads base / maximum / last | 24 / 26 / 25 | 23 / 28 / 27 |
+| Parent FDs base / maximum / last | 65 / 65 / 65 | 87 / 87 / 87 |
+| Child threads base / maximum / last | 28 / 29 / 29 | 28 / 28 / 28 |
+| Child FDs base / maximum / last | 53 / 53 / 53 | 74 / 75 / 75 |
+| Parent trim callbacks before / after | 2 / 4 | 0 / 2 |
+| Child PID before / after eviction | 22732 / 23943 | 22840 / 23918 |
+| Parent process-attempt counter before / after | 44 / 45 | 45 / 46 |
+| First new READY sample since pre-eviction sample | 17.032 s | 17.062 s |
+| Retry delay observed during eviction | 5 s | 5 s |
+| Free SOCKS slots in final monitor samples | 64 | 64 |
+
+The corrected FD collector yielded positive counts; the observed high-water values meet the existing +8 threads/+24 FD tripwires. The final host resource samples were collected while the replacement was starting, not after the final 15-second stability check (which was skipped by the failed assertion). Parent trim callbacks increased by two on both APIs, last level 15 (RUNNING_CRITICAL); child callback delivery was not instrumented. The real SOCKS payload recovered on a different child PID before the LMK settle loop. The monitor then recorded READY with all slots free for about 18 seconds up to failure, without a further attempt. The final analyzer and Direct Boot/revoke steps did not run in this attempt.
+
+**Confirmed harness defect:** the assertion required a different `TransportGeneration.id`, but this ID comes from a process-local AtomicLong, initialized again when a fresh child starts. Both old and replacement children reported 1. The parent-owned process-attempt counter advanced exactly once. The corrected assertion checks distinct PID, unchanged parent, one new attempt, fresh retirement timestamp, READY and full SOCKS capacity, rather than inequality of process-local IDs. The related network retirement wait now checks a fresh retirement timestamp and disappearance of the old PID instead of accepting an earlier STOP with the same local ID. Retrospective inspection of this run shows a fresh STOP timestamp and no child PID at each of the five network-retirement checkpoints on both APIs. A complete rerun must confirm the corrected gate.
+
+Artifacts: [API 30](https://github.com/burbilog/android-as-proxy-2/actions/runs/46938028338/artifacts/15644097393) · [API 34](https://github.com/burbilog/android-as-proxy-2/actions/runs/46938028338/artifacts/15642429668).
 
 **Memory pressure and child death**
 
