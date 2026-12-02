@@ -1,6 +1,6 @@
 # AAP2 local patch for mwiede/JSch 2.28.8
 
-**Status:** Narrow compatibility patch passed GitHub CI on Android API 30 and API 34, including real OpenSSH reverse-forward R14 tests. Physical-device and soak acceptance remain open; this is not a release claim.
+**Status:** Narrow compatibility patch passed earlier GitHub CI on Android API 30 and API 34, but an intermittent client-first R14 truncation was observed in [run 46875606885](https://github.com/burbilog/android-as-proxy-2/actions/runs/46875606885) on API 34 (2880 of 4096 bytes before EOF). Root cause is not yet established. R14, physical-device and soak acceptance remain open; this is not a release claim.
 
 ## Why this patch exists
 
@@ -57,3 +57,7 @@ The strict CI R14 test must pass on both API 30 and API 34:
 Validation passed at AAP2 commit `a23f5cc13cca4ed2fa87086ab81b4ec591d35334`: [A1 E2E run 46595934105](https://github.com/burbilog/android-as-proxy-2/actions/runs/46595934105) passed on both API 30 and API 34. Both client-first and target-first half-close passed, including target-side payload verification. The Android build and unit tests passed in [run 46595934002](https://github.com/burbilog/android-as-proxy-2/actions/runs/46595934002), which executed the patched JAR packaging tasks.
 
 This is emulator evidence only. Physical TC21 / Cruise2 testing, the explicit 100-cycle workflow-dispatch run, and the multi-hour/24-hour soak remain separate gates.
+
+## Intermittent R14 failure — 2026-12-02
+
+At `adf92f8`, API 34 passed the seeded mixed workload and capacity gate; the subsequent client-first half-close returned 2880 of 4096 response bytes, while the target logged request verification, send and shutdown. The opposite direction passed. The API 30 job failed before emulator boot in Gradle dependency resolution. Do not infer that the local patch caused the truncation merely because it was present, or dismiss the failure as emulator noise without evidence. The R14 CI gate now runs 20 independent pairs and retains synthetic TCP metadata and per-case diagnostics. The production patch is unchanged pending localization of the loss.

@@ -156,7 +156,21 @@ restore_network_state() {
   adb shell svc data enable >/dev/null 2>&1 || true
 }
 
+stop_r14_trace() {
+  if [ -n "${R14_CAPTURE_PID:-}" ]; then
+    sudo kill -INT "$R14_CAPTURE_PID" >/dev/null 2>&1 || true
+    R14_CAPTURE_PID=''
+  elif [ -n "${R14_TRACE_JOB:-}" ]; then
+    sudo kill -TERM "$R14_TRACE_JOB" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${R14_TRACE_JOB:-}" ]; then
+    wait "$R14_TRACE_JOB" || true
+    R14_TRACE_JOB=''
+  fi
+}
+
 cleanup() {
+  stop_r14_trace
   # Save the continuous monitor before restoring radios or releasing the
   # instrumentation. On failure the emulator is about to be destroyed.
   if [ "${NETWORK_READY:-0}" = 1 ] && [ ! -s "$NETWORK_MONITOR_FILE" ]; then
@@ -1032,23 +1046,46 @@ if ! python3 "$ROOT/scripts/rc3-chaos.py" run --port "$PORT" --target 10.0.2.2 \
 fi
 echo 'RC3 PASS: baseline and recovered 64 greeting/relay capacity after seeded mixed traffic'
 
-# R14 is a release gate: both directional EOF cases must pass through the
-# real Android JSch reverse-forward channel and the controlled target.
-if ! python3 "$ROOT/scripts/rc3-chaos.py" half-close --port "$PORT" --target 10.0.2.2; then
-  echo 'RC3 R14 half-close failed; capture evidence before recovery' >&2
-  sudo aap2ctl probe "$ID" --json >&2 || true
-  adb logcat -d -s AAP2-DIAG:I | tail -100 >&2 || true
-  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+# R14 is a release gate. Observe multiple independent connections, not
+# retries of a failed operation. A single truncated response fails the gate.
+# Capture only TCP header/sequence metadata for the synthetic target and
+# local reverse port (no SSH/enrollment traffic and no payload dumps).
+R14_ROUNDS=20
+R14_PREFIX="/tmp/aap2-r14-$SDK_LEVEL"
+sudo timeout --signal=INT 360 sh -c 'printf "%s\n" "$$" >&2; exec tcpdump "$@"' sh \
+  -i lo -nn -tt -S -l -s 96 "tcp and (port $PORT or port 18888)" \
+  > "$R14_PREFIX.tcp.txt" 2> "$R14_PREFIX.tcp.stderr" &
+R14_TRACE_JOB=$!
+R14_CAPTURE_PID=''
+for i in $(seq 1 50); do
+  R14_CAPTURE_PID=$(head -n 1 "$R14_PREFIX.tcp.stderr" || true)
+  if single_pid "$R14_CAPTURE_PID" && grep -q 'listening on lo' "$R14_PREFIX.tcp.stderr"; then
+    break
+  fi
+  sleep 0.1
+done
+if ! single_pid "$R14_CAPTURE_PID" || ! grep -q 'listening on lo' "$R14_PREFIX.tcp.stderr"; then
+  echo 'A1 could not start R14 synthetic TCP trace' >&2
+  cat "$R14_PREFIX.tcp.stderr" >&2
   exit 1
+fi
+R14_CLIENT_OK=1
+if ! python3 "$ROOT/scripts/rc3-chaos.py" half-close --port "$PORT" --target 10.0.2.2 \
+    --half-close-rounds "$R14_ROUNDS" | tee "$R14_PREFIX.client.jsonl"; then
+  R14_CLIENT_OK=0
 fi
 TARGET_EVIDENCE=0
 for i in $(seq 1 50); do
-  if python3 - /tmp/aap2-rc3-target.jsonl <<'PY' >/dev/null 2>&1
+  if python3 - /tmp/aap2-rc3-target.jsonl "$R14_ROUNDS" <<'PY' >/dev/null 2>&1
 import json, sys
+from collections import Counter
+rounds = int(sys.argv[2])
+expected = Counter((0xFFFFFFFE - 2 * i, "client_first") for i in range(rounds))
+expected.update((0xFFFFFFFF - 2 * i, "target_first") for i in range(rounds))
 with open(sys.argv[1]) as source:
-    modes = {row['mode'] for row in map(json.loads, source)
-             if row['event'] == 'target_verified'}
-assert modes == {'client_first', 'target_first'}, modes
+    observed = Counter((row['op'], row['mode']) for row in map(json.loads, source)
+                       if row['event'] == 'target_verified')
+assert observed == expected, (expected, observed)
 PY
   then
     TARGET_EVIDENCE=1
@@ -1056,12 +1093,16 @@ PY
   fi
   sleep 0.2
 done
-if [ "$TARGET_EVIDENCE" != 1 ]; then
-  echo 'RC3 R14 target-side evidence missing for one or both directions' >&2
-  tail -80 /tmp/aap2-rc3-target.jsonl >&2
+stop_r14_trace
+if [ "$R14_CLIENT_OK" != 1 ] || [ "$TARGET_EVIDENCE" != 1 ]; then
+  echo "RC3 R14 half-close failed: client_ok=$R14_CLIENT_OK target_evidence=$TARGET_EVIDENCE" >&2
+  sudo aap2ctl probe "$ID" --json >&2 || true
+  adb logcat -d -s AAP2-DIAG:I > "$R14_PREFIX.android-diag.txt" || true
+  tail -100 "$R14_PREFIX.android-diag.txt" >&2 || true
+  tail -120 /tmp/aap2-rc3-target.jsonl >&2
   exit 1
 fi
-echo 'RC3 R14 PASS: both half-close directions verified at client and target'
+echo "RC3 R14 PASS: $R14_ROUNDS pairs; all client and target observations verified"
 kill "$CHAOS_PID"
 wait "$CHAOS_PID" || true
 CHAOS_PID=

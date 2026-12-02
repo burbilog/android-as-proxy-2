@@ -780,6 +780,12 @@ The observed network-phase RSS/thread series are not evidence of unbounded growt
 
 Raw artifacts: [API 30](https://github.com/burbilog/android-as-proxy-2/actions/runs/46843223092/artifacts/15589972684) · [API 34](https://github.com/burbilog/android-as-proxy-2/actions/runs/46843223092/artifacts/15589553928).
 
+**Regression discovered before network/memory validation (2026-12-02)**
+
+A1 run [46875606885](https://github.com/burbilog/android-as-proxy-2/actions/runs/46875606885) on `adf92f8` failed on both APIs for different reasons. API 30 failed in Gradle dependency resolution before emulator boot (multiple existing Maven dependencies could not be resolved). API 34 passed 25 child replacements, blackhole recovery and all 64 slots after mixed traffic, but failed R14 client-first: expected 4096 response bytes, received only 2880 before EOF. Target logged successful request verification, response send and shutdown of its write direction. Target-first passed. The failing point predates the newly added network/FD/LMK phase; neither new gate ran. This is confirmed intermittent data truncation on the tested end-to-end path, not a proven JSch, SOCKS or emulator root cause. Existing passing R14 runs remain historical evidence, not a guarantee of correctness.
+
+The next CI run increases R14 to 20 strict pairs with unique operation IDs, client failure stages and port/timestamp correlation. Host-side TCP sequence/FIN/RST traces and complete synthetic target/client events are retained as artifacts, including on failure. All cases must pass and each must have matching target verification; later successes never erase earlier failures. Host-side packet headers do not alone locate loss inside the emulator. Do not start soak or claim a release gate is green until this anomaly is investigated and FD/LMK validation actually runs. No production transport code changed in this diagnostic follow-up.
+
 **Memory pressure and child death**
 
 Implementation follow-up (2026-12-02, CI pending):

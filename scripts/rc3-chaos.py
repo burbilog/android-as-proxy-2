@@ -77,7 +77,8 @@ class Target(socketserver.BaseRequestHandler):
                     data = exact(sock, size)
                     if data != expected:
                         raise ValueError("target-first payload mismatch")
-                    event("target_verified", op=op, mode="target_first")
+                    event("target_verified", op=op, mode="target_first", peer_port=peer_port,
+                          bytes_received=size, wall_ns=time.time_ns())
                     return
                 if mode == b"D":
                     stage = "download_send"
@@ -107,7 +108,8 @@ class Target(socketserver.BaseRequestHandler):
                     stage = "client_first_send"
                     sock.sendall(expected)
                     sock.shutdown(socket.SHUT_WR)
-                    event("target_verified", op=op, mode="client_first")
+                    event("target_verified", op=op, mode="client_first", peer_port=peer_port,
+                          bytes_sent=size, wall_ns=time.time_ns())
                     return
                 stage = "echo_send"
                 sock.sendall(expected)
@@ -337,33 +339,66 @@ def workload(args):
     return 0 if ok else 1
 
 
+def half_close_cases(rounds):
+    """Keep the original first pair, reserve unique IDs for later pairs."""
+    for index in range(rounds):
+        yield "client_first", 0xFFFFFFFE - 2 * index
+        yield "target_first", 0xFFFFFFFF - 2 * index
+
+
 def half_close(args):
-    """Strict separate R14 observation; target-first needs target evidence."""
+    """Every pair is required. Further observations never erase a failure."""
     results = []
-    for mode, op in (("client_first", 0xFFFFFFFE), ("target_first", 0xFFFFFFFF)):
+    for mode, op in half_close_cases(args.half_close_rounds):
+        stage = "proxy_connect"
+        client_port = None
+
+        def mark_stage(value):
+            nonlocal stage
+            stage = value
+
         try:
             data = payload(op, 4096)
             with open_proxy(args) as sock:
-                greet(sock)
-                connect_target(sock, args)
+                client_port = sock.getsockname()[1]
+                event("half_close_start", mode=mode, op=op, client_port=client_port,
+                      wall_ns=time.time_ns())
+                greet(sock, mark_stage)
+                connect_target(sock, args, mark_stage)
                 if mode == "client_first":
+                    stage = "request_send"
                     sock.sendall(HEADER.pack(b"H", op, len(data)) + data)
+                    stage = "request_fin"
                     sock.shutdown(socket.SHUT_WR)
-                    if exact(sock, len(data)) != data or sock.recv(1) != b"":
+                    stage = "response_receive"
+                    if exact(sock, len(data)) != data:
                         raise ValueError("client-first response mismatch")
+                    stage = "response_fin"
+                    if sock.recv(1) != b"":
+                        raise ValueError("client-first EOF missing")
                 else:
+                    stage = "request_header_send"
                     sock.sendall(HEADER.pack(b"F", op, len(data)))
-                    if exact(sock, 5) != b"READY" or sock.recv(1) != b"":
+                    stage = "ready_receive"
+                    if exact(sock, 5) != b"READY":
+                        raise ValueError("target-first READY mismatch")
+                    stage = "target_fin"
+                    if sock.recv(1) != b"":
                         raise ValueError("target-first EOF missing")
+                    stage = "payload_send_after_fin"
                     sock.sendall(data)
+                    stage = "payload_fin"
                     sock.shutdown(socket.SHUT_WR)
-            event("half_close_client", mode=mode, op=op, ok=True)
+            event("half_close_client", mode=mode, op=op, ok=True,
+                  client_port=client_port, wall_ns=time.time_ns())
             results.append(True)
         except (OSError, EOFError, ValueError) as exc:
-            event("half_close_client", mode=mode, op=op, ok=False, reason=str(exc))
+            event("half_close_client", mode=mode, op=op, ok=False, reason=str(exc),
+                  stage=stage, error_type=type(exc).__name__, client_port=client_port,
+                  wall_ns=time.time_ns())
             results.append(False)
     event("half_close_summary", client_ok=all(results),
-          target_evidence_required=True)
+          cases=len(results), failures=results.count(False), target_evidence_required=True)
     return 0 if all(results) else 1
 
 
@@ -383,6 +418,9 @@ def main():
         command.add_argument("--seed", type=int, default=20261129)
         command.add_argument("--rounds", type=int, default=10)
         command.add_argument("--concurrency", type=int, default=16)
+        if name == "half-close":
+            command.add_argument("--half-close-rounds", type=int, default=1,
+                                 help="strict client-first/target-first pairs")
     args = parser.parse_args()
     if not 1 <= args.target_port <= 65535:
         parser.error("invalid target port")
@@ -398,6 +436,8 @@ def main():
             and 0 <= args.settle <= 300 and 1 <= args.rounds <= 100000
             and 1 <= args.concurrency <= 64):
         parser.error("invalid workload bounds")
+    if args.action == "half-close" and not 1 <= args.half_close_rounds <= 100:
+        parser.error("half-close rounds must be 1..100")
     return workload(args) if args.action == "run" else half_close(args)
 
 

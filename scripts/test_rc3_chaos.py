@@ -8,6 +8,7 @@ import socket
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("chaos", Path(__file__).with_name("rc3-chaos.py"))
 chaos = importlib.util.module_from_spec(spec)
@@ -127,6 +128,42 @@ class TargetTests(unittest.TestCase):
                    and row.get("op") == 15][-1]
         self.assertEqual(failure["stage"], "echo_receive")
         self.assertEqual(failure["error_type"], "ConnectionResetError")
+
+    def test_repeated_half_close_uses_unique_ids_and_checks_both_directions(self):
+        args = SimpleNamespace(half_close_rounds=3)
+        with mock.patch.object(chaos, "open_proxy", lambda _: self.socket()), \
+                mock.patch.object(chaos, "greet"), mock.patch.object(chaos, "connect_target"):
+            self.assertEqual(chaos.half_close(args), 0)
+        with chaos.LOG_LOCK:
+            rows = [json.loads(line) for line in self.output.getvalue().splitlines()]
+        cases = [row for row in rows if row["event"] == "half_close_client"]
+        self.assertEqual(len(cases), 6)
+        self.assertEqual(len({row["op"] for row in cases}), 6)
+        self.assertEqual({(row["mode"], row["op"]) for row in cases},
+                         set(chaos.half_close_cases(3)))
+        self.assertTrue(all(row["ok"] and row["client_port"] for row in cases))
+
+    def test_half_close_failure_is_not_erased_by_later_cases(self):
+        args = SimpleNamespace(half_close_rounds=2)
+        calls = 0
+
+        def connect(_):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionResetError("injected first-case failure")
+            return self.socket()
+
+        with mock.patch.object(chaos, "open_proxy", connect), \
+                mock.patch.object(chaos, "greet"), mock.patch.object(chaos, "connect_target"):
+            self.assertEqual(chaos.half_close(args), 1)
+        with chaos.LOG_LOCK:
+            rows = [json.loads(line) for line in self.output.getvalue().splitlines()]
+        cases = [row for row in rows if row["event"] == "half_close_client"]
+        self.assertEqual(len(cases), 4)
+        self.assertEqual(cases[0]["stage"], "proxy_connect")
+        self.assertFalse(cases[0]["ok"])
+        self.assertTrue(all(row["ok"] for row in cases[1:]))
 
     def test_exact_rejects_truncated_message(self):
         a, b = socket.socketpair()

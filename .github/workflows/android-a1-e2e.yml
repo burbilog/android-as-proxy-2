@@ -65,7 +65,7 @@ jobs:
       - name: Install disposable CI SSH/PAM prerequisites
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq openssh-server openssh-client curl iptables
+          sudo apt-get install -y -qq openssh-server openssh-client curl iptables tcpdump
       - name: Enable KVM access for emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
@@ -100,4 +100,6 @@ jobs:
             /tmp/aap2-transport-churn-${{ matrix.api-level }}.memory.txt
             /tmp/aap2-network-transitions-${{ matrix.api-level }}.jsonl
             /tmp/aap2-network-monitor-${{ matrix.api-level }}.jsonl
+            /tmp/aap2-r14-${{ matrix.api-level }}.*
+            /tmp/aap2-rc3-target.jsonl
           if-no-files-found: ignore
