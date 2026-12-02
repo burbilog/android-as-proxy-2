@@ -2,6 +2,8 @@ package net.isaeff.android.asproxy
 
 import android.content.Intent
 import android.content.Context
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -652,6 +654,18 @@ class A1EnrollmentIntegrationTest {
             context.getSystemService(ConnectivityManager::class.java)
         )
         var sample = 0L
+        // Test-only callback observation in the parent process. Android may
+        // accept an am request without delivering every deprecated trim level.
+        val trimCount = AtomicInteger()
+        val trimLevel = AtomicInteger(-1)
+        val trimObserver = object : ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+            override fun onLowMemory() = Unit
+            override fun onTrimMemory(level: Int) {
+                trimLevel.set(level)
+                trimCount.incrementAndGet()
+            }
+        }
 
         fun writeNetworkSnapshot() {
             val network = connectivity.activeNetwork
@@ -665,6 +679,8 @@ class A1EnrollmentIntegrationTest {
             ) != 0
             val encoded = JSONObject()
                 .put("sample", ++sample)
+                .put("trim_callback_count", trimCount.get())
+                .put("trim_last_level", trimLevel.get())
                 .put("elapsed_ms", SystemClock.elapsedRealtime())
                 .put("wall_ms", System.currentTimeMillis())
                 .put("airplane_mode", airplaneMode)
@@ -718,9 +734,11 @@ class A1EnrollmentIntegrationTest {
             )
         }
 
-        writeNetworkSnapshot()
-        check(networkReady.createNewFile()) { "Could not publish network monitor readiness" }
+        val application = context.applicationContext
+        application.registerComponentCallbacks(trimObserver)
         try {
+            writeNetworkSnapshot()
+            check(networkReady.createNewFile()) { "Could not publish network monitor readiness" }
             // The host runs 35.5 minutes of outages plus handovers, recovery
             // probes and radio-state waits. Leave room for all bounded phases.
             // Keep below the host's 75-minute instrumentation timeout.
@@ -731,6 +749,7 @@ class A1EnrollmentIntegrationTest {
                 }
             }
         } finally {
+            application.unregisterComponentCallbacks(trimObserver)
             networkTemporary.delete()
             networkReady.delete()
             networkRelease.delete()

@@ -693,7 +693,7 @@ Per-API raw evidence:
 | 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | PASS — corrected 100-cycle run #411 (46636211921); both APIs passed the plateau gate; residual PSS observations recorded below |
 | 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | PASS — A1 run #424 (`46656380705`), API 30 and 34; both held deep IDLE + App Standby for 60 s and restored real SOCKS5 HTTP payload without UI/Connect in 0–1 s; same child PID |
 | 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | FUNCTIONAL PASS — run 46843223092, both APIs; network-phase FD measurement invalid, resource gate still open |
-| 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | NOT IMPLEMENTED |
+| 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | IMPLEMENTED — CI pending; trim callback requests and separate child-only eviction; not real kernel LMK |
 | 3 | Run a multi-hour unattended soak, targeting 24 hours, with scheduled blackhole, network changes, Doze and SIGKILL plus resource/time-series collection | NOT RUN |
 | 4 | Physically validate Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including real Doze, suspend/resume and OEM battery-optimization behavior | NOT RUN |
 | 5 | Final reliability review and update of acceptance evidence; keep PR #60 Draft until all applicable gates pass | NOT RUN |
@@ -781,6 +781,13 @@ The observed network-phase RSS/thread series are not evidence of unbounded growt
 Raw artifacts: [API 30](https://github.com/burbilog/android-as-proxy-2/actions/runs/46843223092/artifacts/15589972684) · [API 34](https://github.com/burbilog/android-as-proxy-2/actions/runs/46843223092/artifacts/15589553928).
 
 **Memory pressure and child death**
+
+Implementation follow-up (2026-12-02, CI pending):
+- Correct the shared FD sampler: a failed directory listing, empty listing or zero count is an error, not a valid measurement. During the network phase use root adbd only on the previously verified disposable debuggable emulator; switch before instrumentation starts and restore non-root adb before the Direct Boot test. Do not change application permissions or SELinux.
+- Reject a failed live-child resource read unless a fresh PID observation confirms that the child has disappeared or been replaced. Apply the existing churn high-water tripwires (+8 threads, +24 FDs) to network/pressure samples, without introducing a short-run RSS acceptance threshold.
+- Inject `RUNNING_LOW` and `RUNNING_CRITICAL` trim requests for both processes; log acceptance/refusal and record test-only parent callback count/last level in the structured monitor. A shell request is not proof of callback delivery or actual low memory.
+- Separately SIGKILL only the verified current disposable transport child after READY. Require unchanged parent PID, no sampled overlap, new child/generation, real HTTP payload within 120 seconds, all 64 free SOCKS slots, exactly one new attempt, a stable replacement and observed base 5-second retry. This is LMK-like eviction, not a real kernel LMK event.
+- The next full A1 run must validate these changes and close the previously invalid network-phase FD measurements.
 - Send trim-memory levels supported by the Android API and record the callback/trim response where observable.
 - Separately kill only the exact disposable `:transport` child in the emulator to model process eviction. Label this as LMK-like fault injection, not a genuine kernel LMK event.
 - Verify the parent survives, observes Binder death, respects its retry/backoff policy, starts no overlapping generation and restores real SOCKS payload.

@@ -509,9 +509,11 @@ await_replacement_payload() {
 
 read_process_metrics() {
   local pid="$1" output
-  output=$(timeout 5 adb shell -T "p=/proc/$pid; test -r \"\$p/status\" || exit 1; rss=\$(awk '\$1 == \"VmRSS:\" {print \$2}' \"\$p/status\"); threads=\$(awk '\$1 == \"Threads:\" {print \$2}' \"\$p/status\"); fds=\$(ls \"\$p/fd\" 2>/dev/null | wc -l); printf '%s,%s,%s\n' \"\$rss\" \"\$threads\" \"\$fds\"") || return 1
+  # Check the directory read itself, not the exit status of a trailing wc.
+  # Empty/denied reads must never be published as zero open descriptors.
+  output=$(timeout 5 adb shell -T "p=/proc/$pid; test -r \"\$p/status\" || exit 1; rss=\$(awk '\$1 == \"VmRSS:\" {print \$2}' \"\$p/status\") || exit 1; threads=\$(awk '\$1 == \"Threads:\" {print \$2}' \"\$p/status\") || exit 1; entries=\$(ls -1 \"\$p/fd\") || exit 1; test -n \"\$entries\" || exit 1; fds=\$(printf '%s\n' \"\$entries\" | wc -l); printf '%s,%s,%s\n' \"\$rss\" \"\$threads\" \"\$fds\"") || return 1
   output=$(tr -d '\r ' <<<"$output")
-  [[ "$output" =~ ^[0-9]+,[0-9]+,[0-9]+$ ]] || {
+  [[ "$output" =~ ^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$ ]] || {
     echo "A1 invalid /proc metrics for PID $pid: $output" >&2
     return 1
   }
@@ -585,7 +587,7 @@ PY
 }
 
 network_sample() {
-  local label="$1" snapshot parent child parent_metrics child_metrics listener ssh_tcp server_processes
+  local label="$1" snapshot parent child current_child parent_metrics child_metrics listener ssh_tcp server_processes
   snapshot=$(network_snapshot) || return 1
   parent=$(process_pid "$PKG") || return 1
   single_pid "$parent" || {
@@ -603,7 +605,20 @@ network_sample() {
       echo "A1 overlapping transport child processes during network test: $child" >&2
       return 1
     }
-    child_metrics=$(read_process_metrics "$child" 2>/dev/null || printf 'gone')
+    if ! child_metrics=$(read_process_metrics "$child"); then
+      # Only a genuinely disappearing/replaced child is a missing sample.
+      # A read failure against a still-live PID is a diagnostic failure.
+      current_child=$(process_pid "$PKG.transport") || return 1
+      if [ -n "$current_child" ] && ! single_pid "$current_child"; then
+        echo "A1 overlapping transport children during resource read: $current_child" >&2
+        return 1
+      fi
+      if [ "$current_child" = "$child" ]; then
+        echo "A1 cannot read resources of live child $child" >&2
+        return 1
+      fi
+      child_metrics=gone
+    fi
   else
     child_metrics=absent
   fi
@@ -1073,6 +1088,14 @@ wait "$TEST_PID"
 # This test explicitly reconnects at the end for the subsequent boot gate.
 # The network monitor has its own 70-minute deadline; allow it to finish
 # and report a failure before the host-side instrumentation timeout.
+# Root adbd is needed only on this disposable, already-validated emulator
+# for /proc FD inventory and the later child-only eviction injection. Switch
+# before instrumentation starts: restarting adbd during its lifetime would
+# disconnect the host command and destroy the evidence.
+FAULT_ADB_ROOT=1
+timeout 30 adb root
+timeout 30 adb wait-for-device
+[ "$(adb shell id -u | tr -d '\r')" = 0 ]
 run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" 4500 &
 TEST_PID=$!
 # Wait for the test to actually stop and reconnect the service before curl.
@@ -1386,7 +1409,107 @@ run_airplane_outage 30 "airplane-30s" "$BASE_KIND" || exit 1
 run_airplane_outage 300 "airplane-5m" "$BASE_KIND" || exit 1
 run_airplane_outage 1800 "airplane-30m" "$BASE_KIND" || exit 1
 
-# Release the monitor only after all network restoration checks have passed.
+# Memory-pressure callback injection and LMK-like child eviction are separate
+# fault types. am send-trim-memory does not create real kernel memory pressure;
+# SIGKILL of the exact test child does not claim to be a kernel LMK event.
+memory_trim() {
+  local process="$1" level="$2" result
+  if result=$(timeout 15 adb shell am send-trim-memory --user 0 "$process" "$level" 2>&1); then
+    if [[ "$result" == *Error:* || "$result" == *Exception* ]]; then
+      echo "A1 trim command returned an error: $process $level: $result" >&2
+      return 1
+    fi
+    echo "A1 trim command accepted process=$process level=$level output=$result"
+  else
+    # Frameworks can refuse obsolete levels or a level already reached.
+    # Record only those explicit refusals; transport/ADB errors are failures.
+    case "$result" in
+      *"Unknown level"*|*"unknown level"*|*"not supported"*|*"not allowed"*|*"not a valid level"*|*"Unable to set trim level"*|*"not possible to lower"*|*"already at"*|*"already set"*)
+        echo "A1 trim command refused process=$process level=$level output=$result"
+        ;;
+      *)
+        echo "A1 unexpected trim command failure process=$process level=$level output=$result" >&2
+        return 1
+        ;;
+    esac
+  fi
+}
+network_sample memory_pressure_before >/dev/null || exit 1
+for LEVEL in RUNNING_LOW RUNNING_CRITICAL; do
+  memory_trim "$PKG" "$LEVEL" || exit 1
+  memory_trim "$PKG.transport" "$LEVEL" || exit 1
+done
+sleep 5
+assert_parent_unchanged
+payload_ok || { echo 'A1 SOCKS payload failed after trim-memory requests' >&2; fault_evidence; exit 1; }
+network_sample memory_pressure_after >/dev/null || exit 1
+echo 'A1 PASS: trim-memory requests completed; parent and real SOCKS payload survived (callback delivery recorded separately)'
+
+# Start from a healthy generation, with the unchanged supervisor. Do not
+# restart the server or release the instrumentation to achieve recovery.
+LMK_BEFORE=$(network_sample lmk_before) || exit 1
+LMK_ATTEMPTS=$(network_attempts "$LMK_BEFORE")
+LMK_GENERATION=$(network_generation "$LMK_BEFORE")
+[ -n "$LMK_GENERATION" ] || exit 1
+LMK_OLD=$(process_pid "$PKG.transport")
+single_pid "$LMK_OLD"
+assert_parent_unchanged
+[ "$LMK_OLD" != "$PARENT_PID" ]
+payload_ok
+if ! adb shell -T "test \"\$(pidof $PKG.transport)\" = \"$LMK_OLD\" && test \"\$(pidof $PKG)\" = \"$PARENT_PID\" && kill -KILL $LMK_OLD"; then
+  echo 'A1 LMK-like child-only fault injection failed' >&2
+  fault_evidence
+  exit 1
+fi
+LMK_START=$SECONDS
+LMK_DEADLINE=$((SECONDS + 120))
+LMK_NEW=''
+while [ "$SECONDS" -lt "$LMK_DEADLINE" ]; do
+  assert_parent_unchanged
+  CURRENT_CHILD=$(process_pid "$PKG.transport") || exit 1
+  if [ -n "$CURRENT_CHILD" ] && ! single_pid "$CURRENT_CHILD"; then
+    echo "A1 overlapping children after LMK-like eviction: $CURRENT_CHILD" >&2
+    exit 1
+  fi
+  LMK_SAMPLE=$(network_sample lmk_recovering) || exit 1
+  if single_pid "$CURRENT_CHILD" && [ "$CURRENT_CHILD" != "$LMK_OLD" ] &&
+     payload_ok && [ "$(process_pid "$PKG.transport")" = "$CURRENT_CHILD" ]; then
+    LMK_NEW="$CURRENT_CHILD"
+    break
+  fi
+  sleep 1
+done
+[ -n "$LMK_NEW" ] || { echo 'A1 LMK-like recovery failed' >&2; fault_evidence; exit 1; }
+LMK_PAYLOAD_SECONDS=$((SECONDS - LMK_START))
+# Allow the asynchronous structured heartbeat to catch up to the data plane.
+LMK_SETTLED=0
+for i in $(seq 1 20); do
+  assert_parent_unchanged
+  [ "$(process_pid "$PKG.transport")" = "$LMK_NEW" ] || exit 1
+  LMK_AFTER=$(network_snapshot) || exit 1
+  if python3 - "$LMK_AFTER" "$LMK_GENERATION" "$LMK_ATTEMPTS" <<'PY' >/dev/null
+import json, sys
+s = json.loads(sys.argv[1])
+sys.exit(not (s.get("phase") == "READY" and s.get("generation_id") not in (None, int(sys.argv[2]))
+              and s["process_attempts"] == int(sys.argv[3]) + 1
+              and s.get("socks_free") == s.get("socks_limit") == 64))
+PY
+  then
+    LMK_SETTLED=1
+    break
+  fi
+  sleep 1
+done
+[ "$LMK_SETTLED" = 1 ] || { echo 'A1 LMK-like generation/attempt/slot check failed' >&2; fault_evidence; exit 1; }
+# Observe a stable replacement beyond one base retry interval.
+sleep 15
+assert_parent_unchanged
+[ "$(process_pid "$PKG.transport")" = "$LMK_NEW" ]
+payload_ok
+network_sample lmk_after >/dev/null || exit 1
+echo "A1 PASS: LMK-like SIGKILL child=$LMK_OLD->$LMK_NEW payload_recovery_seconds=$LMK_PAYLOAD_SECONDS"
+
+# Release the monitor only after all network and memory-pressure checks pass.
 adb shell -T "run-as $PKG touch files/a1-ci-network-monitor-release"
 wait "$TEST_PID"
 adb shell -T "run-as $PKG cat files/a1-ci-network-snapshots.jsonl" > "$NETWORK_MONITOR_FILE"
@@ -1402,6 +1525,56 @@ if 120_000 not in delays:
     raise SystemExit("A1 30-minute outage did not exercise the 120-second retry cap")
 print("A1 PASS: network monitor samples={} max_retry_delay_ms={}".format(len(items), max(delays or [0])))
 PY
+# Inspect valid resource counts, checkpoint stability and the post-READY
+# retry from the same structured history. Never infer callback delivery from
+# the shell command or infer kernel LMK behavior from a SIGKILL.
+python3 - "$NETWORK_FILE" "$NETWORK_MONITOR_FILE" <<'PY'
+import json, sys
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+rows, monitor = map(read, sys.argv[1:])
+by_label = {r["host_label"]: r for r in rows}
+def metrics(row, role):
+    v = row[role + "_rss_threads_fds"]
+    if v in ("absent", "gone"):
+        return None
+    result = tuple(map(int, v.split(",")))
+    if len(result) != 3 or min(result) <= 0:
+        raise SystemExit("A1 invalid resource count: " + repr(row["host_label"]) + " " + role)
+    return result
+for role in ("parent", "child"):
+    base = metrics(by_label["baseline"], role)
+    end = metrics(by_label["lmk_after"], role)
+    samples = [m for row in rows if (m := metrics(row, role)) is not None]
+    if base is None or end is None or not samples:
+        raise SystemExit("A1 missing resource baseline/end for " + role)
+    high = tuple(max(m[i] for m in samples) for i in range(3))
+    # Same thread/FD high-water tripwires as the existing churn analyzer.
+    # RSS is observational over this short network/pressure series.
+    if high[1] > base[1] + 8 or high[2] > base[2] + 24:
+        raise SystemExit("A1 network resource tripwire: {} base={} max={}".format(role, base, high))
+    print("A1 NETWORK RESOURCES {} rss/threads/fds base={} end={} max={}".format(role, base, end, high))
+before, after = by_label["lmk_before"], by_label["lmk_after"]
+if (after["process_attempts"] != before["process_attempts"] + 1
+        or after["generation_id"] == before["generation_id"]
+        or after["phase"] != "READY"):
+    raise SystemExit("A1 LMK-like replacement did not remain stable")
+retries = [r["retry_delay_ms"] for r in monitor
+           if before["elapsed_ms"] <= r["elapsed_ms"] <= after["elapsed_ms"]
+           and r.get("retry_delay_ms") is not None]
+if not retries or any(d != 5000 for d in retries):
+    raise SystemExit("A1 expected base 5-second retry after READY child eviction: " + repr(retries))
+trim_before, trim_after = by_label["memory_pressure_before"], by_label["memory_pressure_after"]
+print("A1 parent trim callbacks count={}->{} last_level={}".format(
+    trim_before["trim_callback_count"], trim_after["trim_callback_count"], trim_after["trim_last_level"]))
+print("A1 PASS: network resource tripwires and LMK-like 5-second base retry")
+PY
+
+timeout 30 adb unroot
+timeout 30 adb wait-for-device
+[ "$(adb shell id -u | tr -d '\r')" = 2000 ]
+FAULT_ADB_ROOT=0
 
 # A real FBE cold reboot: test no user unlock and no adb reverse repair.
 # Clear old process logs so the child-process Direct Boot marker is unambiguous.
