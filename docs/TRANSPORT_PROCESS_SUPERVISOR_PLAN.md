@@ -692,7 +692,7 @@ Per-API raw evidence:
 | 0 | Record the actual 3346268 CI evidence and correct the RSS/API attribution in this plan | PASS — this update |
 | 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | PASS — corrected 100-cycle run #411 (46636211921); both APIs passed the plateau gate; residual PSS observations recorded below |
 | 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | PASS — A1 run #424 (`46656380705`), API 30 and 34; both held deep IDLE + App Standby for 60 s and restored real SOCKS5 HTTP payload without UI/Connect in 0–1 s; same child PID |
-| 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | IMPLEMENTED — partial API 34 evidence in run 46713333348; full gate pending |
+| 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | FUNCTIONAL PASS — run 46843223092, both APIs; network-phase FD measurement invalid, resource gate still open |
 | 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | NOT IMPLEMENTED |
 | 3 | Run a multi-hour unattended soak, targeting 24 hours, with scheduled blackhole, network changes, Doze and SIGKILL plus resource/time-series collection | NOT RUN |
 | 4 | Physically validate Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including real Doze, suspend/resume and OEM battery-optimization behavior | NOT RUN |
@@ -752,6 +752,33 @@ Per-API raw evidence:
 - API 34 failed during the 30-minute outage because the instrumentation network monitor's own 45-minute timeout expired (`TimeoutCancellationException: 2700000 ms`), terminating the target process. The full outage/recovery gate is not established.
 - The harness now budgets 70 minutes for the monitor, 75 minutes for the host instrumentation command and 100 minutes for the overall job. These are harness lifetimes only; the individual network recovery deadlines and retry/overlap checks are unchanged. A full rerun on both APIs is required.
 - [CI run and logs](https://github.com/burbilog/android-as-proxy-2/actions/runs/46713333348).
+
+**Network-transition run 46843223092 (commit `3042a7d`, 2026-12-02)**
+
+All six workflows passed. Both A1 API 30/34 jobs completed the entire real OpenSSH/Android E2E suite, including Wi-Fi → cellular → Wi-Fi and all three airplane-mode outages. Both restored a real SOCKS HTTP payload after every network fault without UI interaction or a manual server restart.
+
+| Measurement | API 30 | API 34 |
+| --- | ---: | ---: |
+| Child attempts during 30 s / 5 min / 30 min airplane outages | 2 / 5 / 17 | 2 / 5 / 17 |
+| Maximum observed retry delay | 120 s | 120 s |
+| Network monitor samples | 3,078 | 3,075 |
+| First structured READY after Wi-Fi → cellular retirement | 64.2 s | 63.2 s |
+| First structured READY after cellular → Wi-Fi network sample | 10.0 s | 11.0 s |
+| First structured READY after 30 s / 5 min / 30 min outage network-restored sample | 17.0 / 11.0 / 11.0 s | 16.1 / 11.0 / 11.0 s |
+| Parent network-phase RSS baseline → end (KiB) | 163,668 → 162,316 | 142,692 → 144,924 |
+| Parent network-phase RSS high-water (KiB) | 186,012 | 148,368 |
+| Parent network-phase threads baseline → end / max | 25 → 25 / 26 | 22 → 25 / 25 |
+| Child network-phase threads baseline → end / max | 27 → 24 / 29 | 26 → 25 / 28 |
+
+READY timings were derived from the first one-second structured monitor sample with the matching network handle, relative to the specified host snapshot. READY is not an end-to-end payload check. The first active payload probe was intentionally deferred by 180 seconds after each transition; all five recovery checks succeeded on the first scheduled probe (reported 180–181 s). Actual end-to-end recovery latency within this interval is not measured.
+
+All 231 host-side network samples per API retained the same parent PID, no sampled overlapping child processes, and all successful recovery checkpoints reported 64 free SOCKS slots. The maximum one-second monitor sampling gap was about 1.01 s (API 30) / 1.03 s (API 34). Sampled process inventories are not proof that no shorter transient overlap ever occurred.
+
+**Network-phase FD measurement defect:** all parent/child FD counts were zero in the host-side network JSONL despite live processes and sockets. The collector uses `ls /proc/<pid>/fd 2>/dev/null | wc -l` after adbd is unrooted; a failed directory listing can be converted into a false zero by the pipeline. The exact permission error was suppressed, so its cause is not independently proven by these artifacts. Do not use these FD values as resource-return evidence. Correct the collector to distinguish unavailable reads from valid counts and obtain valid per-process FD observations in a subsequent network/soak run; retain the functional PASS independently. The 25-cycle churn phase, which runs with different adb privileges, did record valid unchanged parent FDs (56 on API 30, 78 on API 34). It also passed both R14 half-close directions, all 64 greeting/relay slots after mixed traffic (zero failures), Direct Boot, update and revoke. Its RSS plateau was explicitly NOT_CHECKED; the separate corrected 100-cycle run remains the plateau evidence.
+
+The observed network-phase RSS/thread series are not evidence of unbounded growth, but neither establish long-term resource plateau. The FD measurement and longer soak remain outstanding.
+
+Raw artifacts: [API 30](https://github.com/burbilog/android-as-proxy-2/actions/runs/46843223092/artifacts/15589972684) · [API 34](https://github.com/burbilog/android-as-proxy-2/actions/runs/46843223092/artifacts/15589553928).
 
 **Memory pressure and child death**
 - Send trim-memory levels supported by the Android API and record the callback/trim response where observable.
