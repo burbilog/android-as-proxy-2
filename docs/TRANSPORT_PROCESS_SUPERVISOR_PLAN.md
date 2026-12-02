@@ -692,7 +692,7 @@ Per-API raw evidence:
 | 0 | Record the actual 3346268 CI evidence and correct the RSS/API attribution in this plan | PASS — this update |
 | 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | PASS — corrected 100-cycle run #411 (46636211921); both APIs passed the plateau gate; residual PSS observations recorded below |
 | 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | PASS — A1 run #424 (`46656380705`), API 30 and 34; both held deep IDLE + App Standby for 60 s and restored real SOCKS5 HTTP payload without UI/Connect in 0–1 s; same child PID |
-| 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | NOT IMPLEMENTED |
+| 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | IMPLEMENTED — partial API 34 evidence in run 46713333348; full gate pending |
 | 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | NOT IMPLEMENTED |
 | 3 | Run a multi-hour unattended soak, targeting 24 hours, with scheduled blackhole, network changes, Doze and SIGKILL plus resource/time-series collection | NOT RUN |
 | 4 | Physically validate Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including real Doze, suspend/resume and OEM battery-optimization behavior | NOT RUN |
@@ -745,6 +745,13 @@ Per-API raw evidence:
 - Exercise controlled complete loss of the SSH path for 30 seconds, 5 minutes and 30 minutes. Distinguish interface/network loss from a TCP blackhole; record which fault was injected.
 - Measure time from restored connectivity to successful SOCKS CONNECT/payload. Capture child generations, retry/backoff events and parent/child resource counts. No overlapping children or resource growth is acceptable.
 - If the emulator image cannot provide a genuine Wi-Fi/mobile handover, mark that subcase unsupported in emulator evidence; do not label a host-side firewall blackhole as a radio/network handover. Cover the genuine handover on physical devices.
+
+**Network-transition run 46713333348 (commit `1ae6bcb3`)**
+- API 30 did not reach the emulator: Gradle dependency resolution received HTTP 429 from Maven Central. This is an infrastructure/build failure, not a network recovery result.
+- API 34 passed Wi-Fi → cellular → Wi-Fi, and the 30-second and 5-minute airplane-mode outages, with real SOCKS payload recovery and new attempts. The observed 180–181 second probe times are upper bounds at the first scheduled probe, not measured actual recovery latency; this run deliberately avoided active reverse-listener probes for the first 180 seconds.
+- API 34 failed during the 30-minute outage because the instrumentation network monitor's own 45-minute timeout expired (`TimeoutCancellationException: 2700000 ms`), terminating the target process. The full outage/recovery gate is not established.
+- The harness now budgets 70 minutes for the monitor, 75 minutes for the host instrumentation command and 100 minutes for the overall job. These are harness lifetimes only; the individual network recovery deadlines and retry/overlap checks are unchanged. A full rerun on both APIs is required.
+- [CI run and logs](https://github.com/burbilog/android-as-proxy-2/actions/runs/46713333348).
 
 **Memory pressure and child death**
 - Send trim-memory levels supported by the Android API and record the callback/trim response where observable.

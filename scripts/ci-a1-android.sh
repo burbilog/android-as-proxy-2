@@ -1071,7 +1071,9 @@ wait "$TEST_PID"
 # A fake direct receiver callback exercises the negative guard: a manual
 # Disconnect must survive any later MY_PACKAGE_REPLACED broadcast.
 # This test explicitly reconnects at the end for the subsequent boot gate.
-run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" 3600 &
+# The network monitor has its own 70-minute deadline; allow it to finish
+# and report a failure before the host-side instrumentation timeout.
+run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" 4500 &
 TEST_PID=$!
 # Wait for the test to actually stop and reconnect the service before curl.
 # Without this handshake, the host could curl through the OLD listener

@@ -721,7 +721,10 @@ class A1EnrollmentIntegrationTest {
         writeNetworkSnapshot()
         check(networkReady.createNewFile()) { "Could not publish network monitor readiness" }
         try {
-            withTimeout(45 * 60 * 1000L) {
+            // The host runs 35.5 minutes of outages plus handovers, recovery
+            // probes and radio-state waits. Leave room for all bounded phases.
+            // Keep below the host's 75-minute instrumentation timeout.
+            withTimeout(70 * 60 * 1000L) {
                 while (!networkRelease.exists()) {
                     delay(1_000L)
                     if (!networkRelease.exists()) writeNetworkSnapshot()
