@@ -692,8 +692,8 @@ Per-API raw evidence:
 | 0 | Record the actual 3346268 CI evidence and correct the RSS/API attribution in this plan | PASS — this update |
 | 1 | Run 100 SIGKILL/replacement cycles on API 30 and API 34; retain per-cycle parent/child RSS, threads and FDs; identify parent thread IDs/names and whether transient threads exit; calculate RSS trend and plateau | PASS — corrected 100-cycle run #411 (46636211921); both APIs passed the plateau gate; residual PSS observations recorded below |
 | 2a | Exercise Doze and App Standby using `dumpsys deviceidle force-idle` and `am set-inactive`; verify automatic recovery after leaving idle without user interaction | PASS — A1 run #424 (`46656380705`), API 30 and 34; both held deep IDLE + App Standby for 60 s and restored real SOCKS5 HTTP payload without UI/Connect in 0–1 s; same child PID |
-| 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | PASS — functional and valid FD evidence on both APIs in run 46938028338; corrected retirement assertion pending rerun |
-| 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | FUNCTIONAL PASS — run 46938028338: trim and child eviction recovered; false-negative local generation ID assertion corrected, full CI pending |
+| 2b | Exercise Wi-Fi/mobile transitions, airplane mode and network outages of 30 seconds, 5 minutes and 30 minutes; measure recovery time and resource return | PASS — full A1 run 46964351364 (`9e2262f`), both APIs; corrected retirement and resource gates passed |
+| 2c | Exercise memory pressure with `am send-trim-memory` and a controlled LMK-like child death; verify supervisor recovery, bounded backoff and absence of a rapid restart loop | PASS — full A1 run 46964351364, both APIs; trim callbacks, stable child-only eviction, 5-second base retry and resource gates; not a real kernel LMK |
 | 3 | Run a multi-hour unattended soak, targeting 24 hours, with scheduled blackhole, network changes, Doze and SIGKILL plus resource/time-series collection | NOT RUN |
 | 4 | Physically validate Zebra TC21 / Android 11 and Seuic Cruise2 / Android 14, including real Doze, suspend/resume and OEM battery-optimization behavior | NOT RUN |
 | 5 | Final reliability review and update of acceptance evidence; keep PR #60 Draft until all applicable gates pass | NOT RUN |
@@ -813,14 +813,39 @@ The corrected FD collector yielded positive counts; the observed high-water valu
 
 Artifacts: [API 30](https://github.com/burbilog/android-as-proxy-2/actions/runs/46938028338/artifacts/15644097393) · [API 34](https://github.com/burbilog/android-as-proxy-2/actions/runs/46938028338/artifacts/15642429668).
 
+**A1 run #439 ([46964351364](https://github.com/burbilog/android-as-proxy-2/actions/runs/46964351364), commit `9e2262f`, 2026-12-02 UTC)**
+
+All six PR workflows completed successfully. Both API 30/34 A1 jobs ran the full real OpenSSH E2E suite, including the corrected fresh-retirement and LMK-like process-replacement assertions, all network transitions, final resource analyzer, Direct Boot and revoke.
+
+| Measurement | API 30 | API 34 |
+| --- | ---: | ---: |
+| Parent RSS baseline / end / maximum (KiB) | 157456 / 155092 / 178640 | 143924 / 146992 / 147228 |
+| Parent threads baseline / end / maximum | 24 / 26 / 26 | 22 / 25 / 26 |
+| Parent FDs baseline / end / maximum | 65 / 65 / 65 | 87 / 87 / 87 |
+| Child RSS baseline / end / maximum (KiB) | 118872 / 118020 / 119812 | 107660 / 106328 / 107952 |
+| Child threads baseline / end / maximum | 30 / 31 / 31 | 30 / 31 / 31 |
+| Child FDs baseline / end / maximum | 53 / 53 / 53 | 74 / 75 / 75 |
+| Parent trim callback count | 2 → 4 | 0 → 2 |
+| LMK-like old → new child PID | 22903 → 24120 | 22827 → 24010 |
+| LMK-like payload recovery | 12 s | 11 s |
+| Network monitor samples | 3112 | 3117 |
+
+Both APIs passed the +8 thread / +24 FD high-water gates, the exactly-one new attempt and fresh retirement checks, the final 15-second stability check, 64 free SOCKS slots and the 5-second base retry check. All three airplane outages produced 2 / 5 / 17 attempts respectively, with a maximum retry delay of 120 seconds. All network payload probes passed after the intentionally passive 180-second observation window (180–181 seconds is an upper bound, not exact recovery latency). Trim requests and child-only SIGKILL are distinct fault injections; actual kernel LMK and child trim callback delivery are not demonstrated. The residual parent thread increase is a soak observation to follow, not a proven leak.
+
+Strict R14 passed all 20 pairs per API again: 80 independently verified connections in this run, 160 across the two consecutive expanded R14 runs. The original 2880/4096-byte failure remains unexplained. Do not claim that it is fixed or that an emulator artifact has been established. Keep strict R14 checks and failure evidence in further diagnostic soak work; any recurrence must fail the test and be investigated before release acceptance.
+
+This run used 25 churn cycles; the 100-cycle plateau gate is still the separate run #411. No physical acceptance is claimed.
+
+Artifacts: [API 30](https://github.com/burbilog/android-as-proxy-2/actions/runs/46964351364/artifacts/15658197759) · [API 34](https://github.com/burbilog/android-as-proxy-2/actions/runs/46964351364/artifacts/15657963529).
+
 **Memory pressure and child death**
 
 Implementation follow-up (2026-12-02, CI pending):
 - Correct the shared FD sampler: a failed directory listing, empty listing or zero count is an error, not a valid measurement. During the network phase use root adbd only on the previously verified disposable debuggable emulator; switch before instrumentation starts and restore non-root adb before the Direct Boot test. Do not change application permissions or SELinux.
 - Reject a failed live-child resource read unless a fresh PID observation confirms that the child has disappeared or been replaced. Apply the existing churn high-water tripwires (+8 threads, +24 FDs) to network/pressure samples, without introducing a short-run RSS acceptance threshold.
 - Inject `RUNNING_LOW` and `RUNNING_CRITICAL` trim requests for both processes; log acceptance/refusal and record test-only parent callback count/last level in the structured monitor. A shell request is not proof of callback delivery or actual low memory.
-- Separately SIGKILL only the verified current disposable transport child after READY. Require unchanged parent PID, no sampled overlap, new child/generation, real HTTP payload within 120 seconds, all 64 free SOCKS slots, exactly one new attempt, a stable replacement and observed base 5-second retry. This is LMK-like eviction, not a real kernel LMK event.
-- The next full A1 run must validate these changes and close the previously invalid network-phase FD measurements.
+- Separately SIGKILL only the verified current disposable transport child after READY. Require unchanged parent PID, no sampled overlap, new child PID and parent-owned attempt (local generation ID may repeat), real HTTP payload within 120 seconds, all 64 free SOCKS slots, exactly one new attempt, a stable replacement and observed base 5-second retry. This is LMK-like eviction, not a real kernel LMK event.
+- The full A1 run #439 validated these changes and closed the previously invalid network-phase FD measurements; see the results above.
 - Send trim-memory levels supported by the Android API and record the callback/trim response where observable.
 - Separately kill only the exact disposable `:transport` child in the emulator to model process eviction. Label this as LMK-like fault injection, not a genuine kernel LMK event.
 - Verify the parent survives, observes Binder death, respects its retry/backoff policy, starts no overlapping generation and restores real SOCKS payload.
