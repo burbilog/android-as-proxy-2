@@ -7,10 +7,15 @@ on:
       - 'app/**'
       - 'server/**'
       - 'scripts/ci-a1-*.sh'
+      - 'scripts/analyze_transport_churn.py'
+      - 'scripts/test_transport_churn.py'
       - 'scripts/rc3-chaos.py'
       - 'scripts/test_rc3_chaos.py'
       - '.github/workflows/android-a1-e2e.yml'
   workflow_dispatch:
+  # Dedicated one-shot branch for the explicit 100-cycle reliability run.
+  push:
+    branches: [reliability/transport-100-cycle-*]
 
 permissions:
   contents: read
@@ -21,8 +26,14 @@ concurrency:
 
 jobs:
   a1-real:
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: ['30', '34']
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Includes setup, build, pre-network E2E, a 75-minute instrumentation
+    # budget and the final Direct Boot/revoke checks.
+    timeout-minutes: 100
     steps:
       - name: Checkout A1 Android app
         uses: actions/checkout@v4
@@ -49,23 +60,27 @@ jobs:
           sh -n scripts/ci-a1-server.sh
           bash -n scripts/ci-a1-android.sh
           python3 -m unittest discover -s scripts -p test_rc3_chaos.py
+          python3 -m unittest discover -s scripts -p test_transport_churn.py
           ./gradlew --no-daemon :app:assembleGithubDebug :app:assembleGithubDebugAndroidTest
       - name: Install disposable CI SSH/PAM prerequisites
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq openssh-server openssh-client curl
+          sudo apt-get install -y -qq openssh-server openssh-client curl iptables tcpdump
       - name: Enable KVM access for emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
             sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Real Android 11 Keystore / PIN / SFTP / SSH -R / SOCKS5 / HTTP / revoke
+      - name: Real Android ${{ matrix.api-level }} Keystore / PIN / SFTP / SSH -R / SOCKS5 / HTTP / revoke
         uses: reactivecircus/android-emulator-runner@v2
         env:
           AAP2_A1_DISPOSABLE: YES
+          # PR CI stays at 25 cycles. Explicit dispatch and the dedicated
+          # reliability branch run 100 cycles with full resource inventories.
+          AAP2_TRANSPORT_CHURN_CYCLES: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/reliability/transport-100-cycle-')) && '100' || '25' }}
         with:
-          api-level: 30
+          api-level: ${{ matrix.api-level }}
           target: google_apis
           arch: x86_64
           profile: pixel_2
@@ -73,3 +88,18 @@ jobs:
           emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim
           emulator-boot-timeout: 480
           script: bash scripts/ci-a1-android.sh
+      - name: Upload transport churn resource metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: transport-churn-api-${{ matrix.api-level }}
+          path: |
+            /tmp/aap2-transport-churn-${{ matrix.api-level }}.csv
+            /tmp/aap2-transport-churn-${{ matrix.api-level }}.summary
+            /tmp/aap2-transport-churn-${{ matrix.api-level }}.threads.tsv
+            /tmp/aap2-transport-churn-${{ matrix.api-level }}.memory.txt
+            /tmp/aap2-network-transitions-${{ matrix.api-level }}.jsonl
+            /tmp/aap2-network-monitor-${{ matrix.api-level }}.jsonl
+            /tmp/aap2-r14-${{ matrix.api-level }}.*
+            /tmp/aap2-rc3-target.jsonl
+          if-no-files-found: ignore

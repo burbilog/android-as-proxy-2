@@ -157,46 +157,60 @@ absent listeners. See [S2_APPROVAL.md](S2_APPROVAL.md#reserved-socks5-ports-manu
 
 ## Diagnose an approved phone's reverse SOCKS5 listener
 
-`aap2ctl list` is passive: UP means only that the kernel currently has
-an IPv4 loopback TCP listener on the reserved port. To actively check
-whether a SOCKS5 no-authentication greeting returns through the tunnel:
+aap2ctl list is passive: UP means only that the kernel currently has
+an IPv4 loopback TCP listener on the reserved port. To check whether a
+SOCKS5 no-authentication greeting returns through the tunnel:
 
-```sh
+~~~sh
 sudo aap2ctl probe ID
 sudo aap2ctl probe ID --timeout 5 --json
-```
+~~~
 
-Replace ID with the exact approved device ID from `aap2ctl list`.
+Replace ID with the exact approved device ID from aap2ctl list.
 The command validates the managed account and unambiguous reserved port,
-then connects only to `127.0.0.1` on that port. The socket operations
-share a single monotonic deadline (0.1–30 seconds; default 5).
+then connects only to 127.0.0.1 on that port. The socket operations
+share one monotonic deadline (0.1–30 seconds; default 5).
 Enrollment metadata and SSH configuration are not changed.
 
-Status values:
+A greeting-only probe verifies only TCP plus SOCKS method negotiation.
+For a real CONNECT and response test, supply an explicit target:
 
-- `tcp_refused`, `tcp_timeout`, `tcp_error`: TCP connection did not succeed.
-- `greeting_eof`, `greeting_timeout`, `greeting_error`: TCP connected,
-  but the two-byte reply could not be read in full.
-- `greeting_invalid`: reply was not SOCKS5/no-authentication.
-- `greeting_ok`: the expected SOCKS5 greeting was received.
+~~~sh
+# A controlled TCP echo service reachable from the phone:
+sudo aap2ctl probe ID --target-host LAB_ECHO_HOST --target-port 18888 --mode echo
 
-Exit status 0 means only `greeting_ok`; 1 means a failed probe or
-refused/invalid device selection. JSON includes the separately sampled
-`listener_up` (true, false or null when unknown), `status`, `stage`,
-`elapsed_ms` and `end_to_end_verified: false`. Invalid CLI syntax
-exits 2. Metadata/validation errors return the usual JSON error object.
+# An SSH server reachable from the phone (banner check only; no authentication):
+sudo aap2ctl probe ID --target-host SSH_HOST --target-port SSH_PORT --mode ssh-banner
+~~~
 
-Neither a passive listener nor a successful greeting proves the identity
-of the endpoint, SOCKS CONNECT, DNS or payload transfer. A greeting EOF
-can also occur during connection-limit saturation. For an end-to-end
-check in a controlled laboratory, use the allocated SOCKS endpoint with
-curl against a known test service reachable from the phone. There is no
-default external destination, periodic polling or automatic restart.
+With a domain target, the command sends a SOCKS5 domain-name request so
+DNS resolution happens on Android (SOCKS5h). Numeric IPv4 and IPv6 targets
+are encoded as address literals. The echo mode sends a short random
+challenge and requires the exact bytes back; use only a controlled echo
+service. The ssh-banner mode requires an SSH-2.0 identification line and
+does not authenticate or verify the target's identity. The target is
+always explicit: the CLI does not assume port 22 or a server hostname.
 
-Do not revoke enrollment, restart global sshd or kill all processes for
-a username as a response to a single failed probe. Targeted reconnect
-requires separate validation of the live SSH connection and PID-safe
-signalling. See [the RC3 plan](../docs/RC3_TRANSPORT_RELIABILITY_PLAN.md#12-server-side-diagnostics-and-recovery-d8).
+Status values identify the stage:
+- tcp_*: connection to the allocated reverse listener failed.
+- greeting_*: SOCKS5 no-authentication negotiation failed.
+- connect_*: SOCKS5 CONNECT failed or returned an invalid reply.
+- payload_*: exact echo challenge transfer failed or succeeded.
+- banner_*: SSH identification banner was missing, invalid or verified.
+
+Exit status 0 means the selected probe completed successfully. With no
+target this means greeting_ok only. With a target it means payload_ok or
+banner_ok. JSON reports status, stage, elapsed_ms, the CONNECT reply code
+when present, target mode/port and end_to_end_verified. The latter is true
+only after the configured payload/banner check succeeds. Invalid CLI syntax
+exits 2; metadata/validation errors return the usual JSON error object.
+
+Neither a passive listener nor a successful greeting proves SOCKS CONNECT,
+DNS or payload transfer. A greeting EOF can also occur during connection-
+limit saturation. Do not run high-concurrency capacity probes in production.
+The end-to-end target probe is diagnostic and non-mutating; it does not
+automatically restart a device. There is no default destination, periodic
+polling or automatic restart.
 
 ## Request a targeted SSH reconnect
 

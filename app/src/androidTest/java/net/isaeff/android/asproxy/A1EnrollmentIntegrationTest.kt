@@ -2,8 +2,15 @@ package net.isaeff.android.asproxy
 
 import android.content.Intent
 import android.content.Context
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
+import org.json.JSONObject
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.delay
@@ -621,15 +628,132 @@ class A1EnrollmentIntegrationTest {
         val ready = File(context.filesDir, "a1-ci-manual-reconnect-ready")
         ready.delete()
         check(ready.createNewFile())
-        // Do not finish instrumentation until the CI host has tested real
-        // HTTP over the restarted -R/SOCKS5. Finishing instrumentation may
-        // terminate its target process and cause a false network failure.
+        // Keep the app process and foreground supervisor alive while the CI
+        // host verifies real SOCKS5 traffic and drives Doze/App Standby. If
+        // instrumentation exits first, Android may terminate the target app
+        // process and foreground service before the host can test recovery.
         val release = File(context.filesDir, "a1-ci-release-disconnect-test")
         release.delete()
-        withTimeout(90_000) {
+        withTimeout(300_000) {
             while (!release.exists()) delay(250)
         }
         release.delete()
+
+        // Keep this same instrumentation runner and app process alive while
+        // the host changes Wi-Fi, mobile data and airplane mode. Starting a
+        // second runner here could let Android terminate the foreground
+        // service between the Doze and network-transition tests.
+        val networkReady = File(context.filesDir, "a1-ci-network-monitor-ready")
+        val networkRelease = File(context.filesDir, "a1-ci-network-monitor-release")
+        val networkHistory = File(context.filesDir, "a1-ci-network-snapshots.jsonl")
+        val networkCurrent = File(context.filesDir, "a1-ci-network-snapshot-current.json")
+        val networkTemporary = File(context.filesDir, "a1-ci-network-snapshot-current.tmp")
+        listOf(networkReady, networkRelease, networkHistory, networkCurrent, networkTemporary)
+            .forEach { it.delete() }
+        val connectivity = requireNotNull(
+            context.getSystemService(ConnectivityManager::class.java)
+        )
+        var sample = 0L
+        // Test-only callback observation in the parent process. Android may
+        // accept an am request without delivering every deprecated trim level.
+        val trimCount = AtomicInteger()
+        val trimLevel = AtomicInteger(-1)
+        val trimObserver = object : ComponentCallbacks2 {
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+            override fun onLowMemory() = Unit
+            override fun onTrimMemory(level: Int) {
+                trimLevel.set(level)
+                trimCount.incrementAndGet()
+            }
+        }
+
+        fun writeNetworkSnapshot() {
+            val network = connectivity.activeNetwork
+            val capabilities = network?.let(connectivity::getNetworkCapabilities)
+            val link = network?.let(connectivity::getLinkProperties)
+            val diagnostics = LiveTransportDiagnostics.snapshot()
+            val generation = diagnostics.current
+            val socks = generation?.socks
+            val airplaneMode = Settings.Global.getInt(
+                context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0
+            ) != 0
+            val encoded = JSONObject()
+                .put("sample", ++sample)
+                .put("trim_callback_count", trimCount.get())
+                .put("trim_last_level", trimLevel.get())
+                .put("elapsed_ms", SystemClock.elapsedRealtime())
+                .put("wall_ms", System.currentTimeMillis())
+                .put("airplane_mode", airplaneMode)
+                .put("network_present", network != null)
+                .put("network_handle", network?.networkHandle ?: JSONObject.NULL)
+                .put("interface", link?.interfaceName ?: JSONObject.NULL)
+                .put("internet", capabilities?.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_INTERNET) == true)
+                .put("validated", capabilities?.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true)
+                .put("transport_wifi", capabilities?.hasTransport(
+                    NetworkCapabilities.TRANSPORT_WIFI) == true)
+                .put("transport_cellular", capabilities?.hasTransport(
+                    NetworkCapabilities.TRANSPORT_CELLULAR) == true)
+                .put("transport_ethernet", capabilities?.hasTransport(
+                    NetworkCapabilities.TRANSPORT_ETHERNET) == true)
+                .put("transport_vpn", capabilities?.hasTransport(
+                    NetworkCapabilities.TRANSPORT_VPN) == true)
+                .put("supervisor_uptime_ms",
+                    diagnostics.supervisorUptimeMs ?: JSONObject.NULL)
+                .put("process_attempts", diagnostics.processAttempts)
+                .put("generation_id", generation?.id ?: JSONObject.NULL)
+                .put("phase", generation?.phase?.name ?: JSONObject.NULL)
+                .put("stop_reason", generation?.reason?.name ?: JSONObject.NULL)
+                .put("last_retirement_generation",
+                    diagnostics.lastRetirement?.generation ?: JSONObject.NULL)
+                .put("last_retirement_wall_ms",
+                    diagnostics.lastRetirement?.atWallMs ?: JSONObject.NULL)
+                .put("last_retirement_reason",
+                    diagnostics.lastRetirement?.reason?.name ?: JSONObject.NULL)
+                .put("retry_action", diagnostics.retry?.action?.name ?: JSONObject.NULL)
+                .put("retry_delay_ms", diagnostics.retry?.delayMs ?: JSONObject.NULL)
+                .put("socks_limit", socks?.limit ?: JSONObject.NULL)
+                .put("socks_occupied", socks?.occupied ?: JSONObject.NULL)
+                .put("socks_free", socks?.free ?: JSONObject.NULL)
+                .put("socks_clients", socks?.clients ?: JSONObject.NULL)
+                .put("socks_peers", socks?.peers ?: JSONObject.NULL)
+                .put("socks_tasks", socks?.tasks ?: JSONObject.NULL)
+                .put("forwarded_sockets", generation?.forwarded ?: JSONObject.NULL)
+                .put("ssh_threads", generation?.sshThreads ?: JSONObject.NULL)
+                .put("process_accepted", diagnostics.process.accepted)
+                .put("process_completed", diagnostics.process.completed)
+                .put("process_rejected", diagnostics.process.rejected)
+                .toString()
+            networkHistory.appendText(encoded + "\n", Charsets.UTF_8)
+            networkTemporary.writeText(encoded, Charsets.UTF_8)
+            java.nio.file.Files.move(
+                networkTemporary.toPath(), networkCurrent.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE
+            )
+        }
+
+        val application = context.applicationContext
+        application.registerComponentCallbacks(trimObserver)
+        try {
+            writeNetworkSnapshot()
+            check(networkReady.createNewFile()) { "Could not publish network monitor readiness" }
+            // The host runs 35.5 minutes of outages plus handovers, recovery
+            // probes and radio-state waits. Leave room for all bounded phases.
+            // Keep below the host's 75-minute instrumentation timeout.
+            withTimeout(70 * 60 * 1000L) {
+                while (!networkRelease.exists()) {
+                    delay(1_000L)
+                    if (!networkRelease.exists()) writeNetworkSnapshot()
+                }
+            }
+        } finally {
+            application.unregisterComponentCallbacks(trimObserver)
+            networkTemporary.delete()
+            networkReady.delete()
+            networkRelease.delete()
+        }
     }
 
     @Test

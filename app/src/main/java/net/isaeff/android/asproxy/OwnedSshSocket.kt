@@ -1,12 +1,15 @@
 package net.isaeff.android.asproxy
 
 import com.jcraft.jsch.SocketFactory
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * One physical SSH transport attempt. JSch receives the connected socket
@@ -18,7 +21,7 @@ internal class OwnedSshSocket(
     private val resolver: BoundedDnsResolver,
     private val dnsTimeoutMs: Long = 15_000L,
     private val connectTimeoutMs: Long = 30_000L,
-    private val nowNs: () -> Long = System::nanoTime,
+    private val nowNs: () -> Long = TransportClock::elapsedRealtimeNanos,
     private val newSocket: () -> Socket = { Socket() },
     private val beforeConnect: (() -> Unit)? = null,
     private val onTcpConnected: (() -> Unit)? = null
@@ -26,12 +29,21 @@ internal class OwnedSshSocket(
     init { require(dnsTimeoutMs > 0 && connectTimeoutMs > 0) }
 
     private val lock = Any()
+    private val lastInputProgressNs = AtomicLong(-1L)
     private var started = false
     private var closed = false
     private var closeStarted = false
     private var owned: Socket? = null
 
     val isClosed: Boolean get() = synchronized(lock) { closed }
+
+    /** Age of the last successful inbound read, independent of JSch's Session flag. */
+    val inputProgressAgeMs: Long?
+        get() {
+            val last = lastInputProgressNs.get()
+            return if (last < 0L) null
+            else TimeUnit.NANOSECONDS.toMillis((nowNs() - last).coerceAtLeast(0L))
+        }
 
     private fun requireOpen() {
         if (isClosed) throw SocketException("SSH transport retired")
@@ -74,6 +86,7 @@ internal class OwnedSshSocket(
                 requireOpen()
                 if (deadline - nowNs() <= 0L)
                     throw SocketTimeoutException("SSH TCP deadline expired")
+                lastInputProgressNs.compareAndSet(-1L, nowNs())
                 onTcpConnected?.invoke()
                 requireOpen()
                 return socket
@@ -91,7 +104,23 @@ internal class OwnedSshSocket(
         throw last ?: SocketException("No usable SSH address")
     }
 
-    override fun getInputStream(socket: Socket) = socket.getInputStream()
+    override fun getInputStream(socket: Socket): InputStream {
+        val source = socket.getInputStream()
+        return object : FilterInputStream(source) {
+            override fun read(): Int {
+                val value = super.read()
+                if (value >= 0) lastInputProgressNs.set(nowNs())
+                return value
+            }
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                val count = source.read(buffer, offset, length)
+                if (count > 0) lastInputProgressNs.set(nowNs())
+                return count
+            }
+        }
+    }
+
     override fun getOutputStream(socket: Socket) = socket.getOutputStream()
 
     private fun discard(socket: Socket) {

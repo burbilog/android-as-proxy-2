@@ -76,6 +76,44 @@ class TransportGenerationTest {
         }
     }
 
+    @Test fun readySessionWithoutInboundProgressIsRetiredAfterGrace() {
+        val clock = AtomicLong()
+        val gen = TransportGeneration(0, clock::get, {}, scanMs = 10)
+        gen.startWatchdog()
+        var peer: Socket? = null
+        try {
+            ServerSocket(0, 16, loopback).use { listener ->
+                val client = gen.transport.createSocket("127.0.0.1", listener.localPort)
+                peer = listener.accept()
+                assertTrue(gen.publishReady { })
+                gen.setSessionConnected(true)
+
+                // One inbound byte proves that progress is measured at the
+                // SocketFactory stream boundary, not inferred from Session state.
+                clock.set(TimeUnit.SECONDS.toNanos(1))
+                peer!!.getOutputStream().write(0x42)
+                peer!!.getOutputStream().flush()
+                assertEquals(0x42, gen.transport.getInputStream(client).read())
+
+                // 59,999 ms since the last successful read is still within grace.
+                clock.set(TimeUnit.MILLISECONDS.toNanos(60_999L))
+                Thread.sleep(30)
+                assertNull(gen.stopReason)
+
+                // Once the 60-second backstop expires, the independent watchdog
+                // seals the generation even though Session.isConnected is true.
+                clock.set(TimeUnit.MILLISECONDS.toNanos(61_001L))
+                awaitCondition {
+                    gen.stopReason == TransportGeneration.StopReason.SSH_LOST
+                }
+            }
+        } finally {
+            gen.retire(null, 11010)
+            peer?.close()
+        }
+        assertEquals(TransportGeneration.Phase.CLOSED, gen.currentPhase)
+    }
+
     @Test fun cleanupStuckRetainsGenerationUntilActualLibraryThreadExit() {
         val clock = AtomicLong()
         val stuck = CountDownLatch(1)

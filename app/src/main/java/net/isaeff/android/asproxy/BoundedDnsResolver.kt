@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
 internal class BoundedDnsResolver(
     private val capacity: Int,
     private val lookup: (String) -> Array<InetAddress> = InetAddress::getAllByName,
-    private val nowNs: () -> Long = System::nanoTime
+    private val nowNs: () -> Long = TransportClock::elapsedRealtimeNanos
 ) {
     init { require(capacity > 0) }
 

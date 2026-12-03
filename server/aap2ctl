@@ -1365,11 +1365,166 @@ def socks_greeting(port, timeout=5.0):
         return result(stage + '_error')
 
 
+def socks_target_address(host):
+    """Encode a SOCKS5 destination without resolving DNS on the relay server."""
+    if not isinstance(host, str) or not host or any(
+            ch.isspace() or ch in '/\\\x00' for ch in host):
+        raise ValueError('invalid probe target host')
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            encoded = host.encode('idna')
+        except UnicodeError:
+            raise ValueError('invalid IDNA probe target host')
+        normalized = encoded[:-1] if encoded.endswith(b'.') else encoded
+        labels = normalized.split(b'.')
+        if (not encoded or len(encoded) > 255 or not labels or
+                any(not label or len(label) > 63 or label.startswith(b'-') or
+                    label.endswith(b'-') or
+                    any(not (48 <= byte <= 57 or 65 <= byte <= 90 or
+                             97 <= byte <= 122 or byte == 45) for byte in label)
+                    for label in labels)):
+            raise ValueError('probe target must be a valid 1-255 byte DNS hostname')
+        return b'\x03' + bytes((len(encoded),)) + encoded
+    if isinstance(address, ipaddress.IPv4Address):
+        return b'\x01' + address.packed
+    if '%' in host:
+        raise ValueError('scoped IPv6 probe targets are not supported')
+    return b'\x04' + address.packed
+
+
+def socks_connect_probe(port, target_host, target_port, mode='echo', timeout=5.0):
+    """Verify SOCKS CONNECT and a bounded response over one total deadline.
+
+    mode='echo' requires a controlled target that returns the exact bytes sent.
+    mode='ssh-banner' checks for an SSH-2.0 banner from the explicit target.
+    The target is resolved by the Android SOCKS5 server for domain names.
+    """
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError('invalid probe port')
+    if not isinstance(target_port, int) or not 1 <= target_port <= 65535:
+        raise ValueError('invalid probe target port')
+    if mode not in ('echo', 'ssh-banner'):
+        raise ValueError('probe mode must be echo or ssh-banner')
+    address = socks_target_address(target_host)
+    if not 0.1 <= timeout <= 30.0:
+        raise ValueError('probe timeout must be between 0.1 and 30 seconds')
+
+    started = time.monotonic()
+    deadline = started + timeout
+    stage = 'tcp'
+    reply_code = None
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise socket.timeout('probe deadline expired')
+        return left
+
+    def result(status):
+        fields = {'status': status, 'stage': stage,
+                  'elapsed_ms': int((time.monotonic() - started) * 1000)}
+        if reply_code is not None:
+            fields['connect_reply_code'] = reply_code
+        return fields
+
+    def read_exact(sock, length):
+        data = bytearray()
+        while len(data) < length:
+            sock.settimeout(remaining())
+            chunk = sock.recv(length - len(data))
+            remaining()
+            if not chunk:
+                raise EOFError('probe peer closed during ' + stage)
+            data.extend(chunk)
+        return bytes(data)
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(remaining())
+            sock.connect(('127.0.0.1', port))
+            remaining()
+
+            stage = 'greeting'
+            sock.settimeout(remaining())
+            sock.sendall(b'\x05\x01\x00')
+            remaining()
+            if read_exact(sock, 2) != b'\x05\x00':
+                return result('greeting_invalid')
+
+            stage = 'connect'
+            request = (b'\x05\x01\x00' + address +
+                       struct.pack('!H', target_port))
+            sock.settimeout(remaining())
+            sock.sendall(request)
+            remaining()
+            head = read_exact(sock, 4)
+            if head[0] != 0x05 or head[2] != 0x00 or head[3] not in (0x01, 0x03, 0x04):
+                return result('connect_invalid')
+            reply_code = head[1]
+            atyp = head[3]
+            if atyp == 0x01:
+                read_exact(sock, 4 + 2)
+            elif atyp == 0x04:
+                read_exact(sock, 16 + 2)
+            else:
+                length = read_exact(sock, 1)[0]
+                if length == 0:
+                    return result('connect_invalid')
+                read_exact(sock, length + 2)
+            if reply_code != 0x00:
+                return result('connect_rejected')
+
+            if mode == 'echo':
+                stage = 'payload'
+                payload = b'AAP2-PROBE\x00' + secrets.token_bytes(16)
+                sock.settimeout(remaining())
+                sock.sendall(payload)
+                remaining()
+                if read_exact(sock, len(payload)) != payload:
+                    return result('payload_mismatch')
+                return result('payload_ok')
+
+            stage = 'banner'
+            banner = bytearray()
+            while len(banner) < 255 and not banner.endswith(b'\n'):
+                banner.extend(read_exact(sock, 1))
+            if not banner.endswith(b'\r\n') or not banner.startswith(b'SSH-2.0-'):
+                return result('banner_invalid')
+            return result('banner_ok')
+    except socket.timeout:
+        return result(stage + '_timeout')
+    except EOFError:
+        return result(stage + '_eof')
+    except ConnectionRefusedError:
+        return result('tcp_refused' if stage == 'tcp' else stage + '_refused')
+    except OSError:
+        return result(stage + '_error')
+
+
 def probe_enrollment(args):
     """Active but non-mutating check of an explicitly selected device."""
     require_root()
     if not 0.1 <= args.timeout <= 30.0:
         raise SetupError('probe timeout must be between 0.1 and 30 seconds')
+    target_host = getattr(args, 'target_host', None)
+    target_port = getattr(args, 'target_port', None)
+    requested_mode = getattr(args, 'mode', None)
+    mode = requested_mode or 'echo'
+    if (target_host is None) != (target_port is None):
+        raise SetupError('--target-host and --target-port must be supplied together')
+    if target_host is None and requested_mode is not None:
+        raise SetupError('--mode requires --target-host and --target-port')
+    if target_host is not None:
+        try:
+            socks_target_address(target_host)
+        except ValueError as exc:
+            raise SetupError(str(exc))
+        if not isinstance(target_port, int) or not 1 <= target_port <= 65535:
+            raise SetupError('probe target port must be between 1 and 65535')
+        if mode not in ('echo', 'ssh-banner'):
+            raise SetupError('probe mode must be echo or ssh-banner')
     with state_lock():
         record = read_metadata(args.enrollment_id)
         if record['state'] != 'approved' or record.get('proxy_removed', False):
@@ -1384,11 +1539,21 @@ def probe_enrollment(args):
     # Never hold the state mutation lock across a network wait. This is
     # a point-in-time observation, not an attestation of the device.
     listeners = loopback_listeners()
-    observation = socks_greeting(port, args.timeout)
-    ok = observation['status'] == 'greeting_ok'
+    if target_host is None:
+        observation = socks_greeting(port, args.timeout)
+        verified = False
+        ok = observation['status'] == 'greeting_ok'
+    else:
+        observation = socks_connect_probe(
+            port, target_host, target_port, mode, args.timeout)
+        verified = observation['status'] in ('payload_ok', 'banner_ok')
+        ok = verified
     fields = dict(id=record['id'], remote_port=port, listen_address='127.0.0.1',
                   listener_up=None if listeners is None else port in listeners,
-                  end_to_end_verified=False, **observation)
+                  end_to_end_verified=verified, **observation)
+    if target_host is not None:
+        fields['target_mode'] = mode
+        fields['target_port'] = target_port
     if json_mode(args):
         emit_json('probe', ok, **fields)
     else:
@@ -1398,7 +1563,12 @@ def probe_enrollment(args):
             'UP' if fields['listener_up'] else 'DOWN'))
         print('SOCKS5: {} ({} ms)'.format(observation['status'],
                                        observation['elapsed_ms']))
-        print('Greeting only; device identity, CONNECT and payload are not verified.')
+        if target_host is None:
+            print('Greeting only; device identity, CONNECT and payload are not verified.')
+        else:
+            print('Target: {}:{} ({})'.format(target_host, target_port, mode))
+            print('End-to-end data verification: {}'.format(
+                'verified' if verified else 'FAILED'))
     return 0 if ok else 1
 
 
@@ -1670,10 +1840,14 @@ def main():
     li.add_argument('--all', action='store_true',
                     help='include revoked registrations in text and JSON output')
     li.set_defaults(func=list_enrollments)
-    pr = sub.add_parser('probe', help='actively check one approved device SOCKS5 greeting')
+    pr = sub.add_parser('probe', help='check one approved device SOCKS5 endpoint')
     pr.add_argument('enrollment_id', help='S2 enrollment ID (six digits or legacy hex)')
     pr.add_argument('--timeout', type=float, default=5.0,
                     help='total socket deadline in seconds (0.1-30, default 5)')
+    pr.add_argument('--target-host', help='optional explicit SOCKS CONNECT target; DNS is resolved by Android')
+    pr.add_argument('--target-port', type=int, help='target TCP port; requires --target-host')
+    pr.add_argument('--mode', choices=('echo', 'ssh-banner'),
+                    help='echo exact challenge bytes or verify an SSH-2.0 banner (default with target: echo)')
     pr.set_defaults(func=probe_enrollment)
     rs = sub.add_parser('restart', help='inspect or explicitly terminate one approved SSH listener owner')
     rs.add_argument('enrollment_id', help='S2 enrollment ID (six digits or legacy hex)')

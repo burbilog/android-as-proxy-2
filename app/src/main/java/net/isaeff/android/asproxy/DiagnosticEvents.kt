@@ -36,22 +36,34 @@ internal object DiagnosticEvents {
         USER_DNS_FAILURES, USER_DNS_TIMEOUTS, USER_DNS_REJECTED,
         SSH_DNS, SSH_DNS_DETACHED, SSH_DNS_AGE_MS, SSH_DNS_FAILURES,
         SSH_DNS_TIMEOUTS, SSH_DNS_REJECTED, DROPPED, WRITER_FAILURES,
-        GENERATION_AGE_MS, SSH_UPTIME_MS, STOPPED_FROM, COUNT,
+        GENERATION_AGE_MS, SSH_UPTIME_MS, SSH_INPUT_AGE_MS, STOPPED_FROM, COUNT,
         TERM_NEGOTIATION_ENDED, TERM_HANDSHAKE_TIMEOUT, TERM_DNS_FAILED, TERM_DNS_TIMEOUT,
         TERM_CONNECT_FAILED, TERM_CONNECT_TIMEOUT, TERM_NORMAL_EOF, TERM_READ_ERROR,
         TERM_WRITE_ERROR, TERM_HALF_CLOSE_ERROR, TERM_HALF_CLOSE_TIMEOUT, TERM_WRITE_STALL,
         TERM_GENERATION_SHUTDOWN, TERM_INTERNAL_ERROR, TERM_WORKER_REJECTED
     }
     data class Field private constructor(val key: Key, val value: String) {
+        internal fun wireValue(): String = value
         companion object {
             fun number(key: Key, value: Number) = Field(key, value.toString())
             fun flag(key: Key, value: Boolean) = Field(key, value.toString())
             fun symbol(key: Key, value: Enum<*>) = Field(key, value.name)
+            internal fun fromWire(keyName: String, value: String): Field? {
+                if (value.length > 64 || value.any { it.isISOControl() }) return null
+                val key = runCatching { Key.valueOf(keyName) }.getOrNull() ?: return null
+                return Field(key, value)
+            }
         }
     }
 
     private data class State(val history: DiagnosticHistory, val run: String, val startedMs: Long)
     @Volatile private var state: State? = null
+    @Volatile private var forwarder: ((Code, Long?, Severity, List<Field>) -> Unit)? = null
+
+    /** The :transport process forwards typed events; it never opens the history writer. */
+    fun setForwarder(value: ((Code, Long?, Severity, List<Field>) -> Unit)?) {
+        forwarder = value
+    }
 
     @Synchronized
     fun initialize(context: Context) {
@@ -71,8 +83,14 @@ internal object DiagnosticEvents {
 
     fun event(code: Code, generation: Long? = null, severity: Severity = Severity.INFO,
               vararg fields: Field) {
-        // JVM tests of transport primitives do not initialize Android logging.
-        val current = state ?: return
+        // The child process has no history writer. Forward typed events to the
+        // parent, which remains the single diagnostics disk writer.
+        val current = state
+        if (current == null) {
+            try { forwarder?.invoke(code, generation, severity, fields.toList()) }
+            catch (_: RuntimeException) { }
+            return
+        }
         val elapsed = SystemClock.elapsedRealtime()
         val stamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
             .apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date())
@@ -109,6 +127,11 @@ internal object DiagnosticEvents {
 class Aap2Application : Application() {
     override fun onCreate() {
         super.onCreate()
-        DiagnosticEvents.initialize(this)
+        // DiagnosticHistory has a single process-local writer. Only the main
+        // process initializes it; the future transport child will forward its
+        // structured events to the parent instead of opening these files.
+        if (AndroidProcessIdentity.isMainProcess(this)) {
+            DiagnosticEvents.initialize(this)
+        }
     }
 }

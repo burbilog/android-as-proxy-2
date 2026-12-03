@@ -43,7 +43,7 @@ class Socks5ProxyServer internal constructor(
     private val dnsResolver: BoundedDnsResolver = BoundedDnsResolver.user,
     private val dnsTimeoutMs: Long = 15_000L,
     private val writeStallMs: Long = 180_000L,
-    private val nowNs: () -> Long = System::nanoTime,
+    private val nowNs: () -> Long = TransportClock::elapsedRealtimeNanos,
     private val onAcceptFailure: (() -> Unit)? = null
 ) : AutoCloseable {
     init {
@@ -56,6 +56,11 @@ class Socks5ProxyServer internal constructor(
     // No socket I/O, callbacks or waits while holding this lock.
     private val registryLock = Any()
     private val connections = mutableSetOf<Connection>()
+
+    // The remote source port identifies the corresponding JSch-owned socket.
+    // Invoked outside registryLock after the accepted socket has been closed.
+    @Volatile
+    internal var onClientClosed: ((Int) -> Unit)? = null
     private var sealed = false
     private var closeStarted = false
     private var starting = false
@@ -221,7 +226,7 @@ class Socks5ProxyServer internal constructor(
                         }
                     }
                 } finally {
-                    if (connection == null) closeQuietly(client)
+                    if (connection == null) closeAcceptedClient(client)
                 }
                 val admitted = connection
                 if (admitted == null) {
@@ -342,7 +347,10 @@ class Socks5ProxyServer internal constructor(
     }
 
     private fun closeOwnedSockets(connection: Connection) {
-        val peer = synchronized(registryLock) { connection.peer }
+        val (peer, reason) = synchronized(registryLock) {
+            connection.peer to connection.reason
+        }
+        val remotePort = connection.client.port
         try {
             closeQuietly(connection.client)
             peer?.let(::closeQuietly)
@@ -351,7 +359,32 @@ class Socks5ProxyServer internal constructor(
                 connection.socketsClosed = true
                 finalizeIfComplete(connection)
             }
+            // A normal SOCKS reply/EOF must be allowed to drain through the
+            // JSch reader. Closing the paired socket immediately can discard
+            // bytes already written (for example, the 05 FF auth rejection).
+            // Abort the JSch side only for forced teardown/error paths where
+            // the reader may otherwise remain blocked indefinitely.
+            if (requiresForwardedSocketAbort(reason)) notifyClientClosed(remotePort)
         }
+    }
+
+    private fun requiresForwardedSocketAbort(reason: CloseReason?): Boolean = when (reason) {
+        CloseReason.HANDSHAKE_TIMEOUT,
+        CloseReason.DNS_TIMEOUT,
+        CloseReason.CONNECT_TIMEOUT,
+        CloseReason.READ_ERROR,
+        CloseReason.WRITE_ERROR,
+        CloseReason.HALF_CLOSE_ERROR,
+        CloseReason.HALF_CLOSE_TIMEOUT,
+        CloseReason.WRITE_STALL,
+        CloseReason.GENERATION_SHUTDOWN,
+        CloseReason.INTERNAL_ERROR,
+        CloseReason.WORKER_REJECTED -> true
+        CloseReason.NEGOTIATION_ENDED,
+        CloseReason.DNS_FAILED,
+        CloseReason.CONNECT_FAILED,
+        CloseReason.NORMAL_EOF,
+        null -> false
     }
 
     private fun finalizeIfComplete(connection: Connection) {
@@ -653,6 +686,21 @@ class Socks5ProxyServer internal constructor(
         }
     }
 
+    private fun closeAcceptedClient(client: Socket) {
+        val remotePort = client.port
+        closeQuietly(client)
+        notifyClientClosed(remotePort)
+    }
+
+    private fun notifyClientClosed(remotePort: Int) {
+        if (remotePort !in 1..65535) return
+        try {
+            onClientClosed?.invoke(remotePort)
+        } catch (_: RuntimeException) {
+            // Socket cleanup/accounting must not depend on the callback.
+        }
+    }
+
     private fun closeQuietly(socket: Socket) {
         try { socket.close() } catch (_: IOException) { }
     }
@@ -687,16 +735,16 @@ class Socks5ProxyServer internal constructor(
      * not been confirmed; do not interpret it as permission to replace us.
      */
     internal fun awaitTermination(timeout: Long, unit: TimeUnit): Boolean {
-        val deadline = System.nanoTime() + unit.toNanos(timeout)
+        val deadline = nowNs() + unit.toNanos(timeout)
         val threads = synchronized(registryLock) { listOfNotNull(acceptThread, scannerThread) }
         for (thread in threads) {
             if (!thread.isAlive) continue
-            val remaining = deadline - System.nanoTime()
+            val remaining = deadline - nowNs()
             if (remaining <= 0L) return false
             TimeUnit.NANOSECONDS.timedJoin(thread, remaining)
             if (thread.isAlive) return false
         }
-        val remaining = (deadline - System.nanoTime()).coerceAtLeast(0L)
+        val remaining = (deadline - nowNs()).coerceAtLeast(0L)
         if (!workers.awaitTermination(remaining, TimeUnit.NANOSECONDS)) return false
         return synchronized(registryLock) {
             sealed && shutdownComplete && !starting && connections.isEmpty() &&

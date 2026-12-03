@@ -1,6 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
+        <!-- This receiver runs in the same process as the production transport service. -->
+        <receiver
+            android:name=".TransportDirectBootProbeReceiver"
+            android:enabled="true"
+            android:exported="false"
+            android:directBootAware="true"
+            android:process="net.isaeff.android.asproxy2.transport">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Test-only parent lifetime-token owner; absent from release APKs. -->
+        <service
+            android:name=".TransportParentTokenTestService"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="false"
+            android:process="net.isaeff.android.asproxy2.transporttestparent"
+            android:stopWithTask="false" />
+
         <!-- Debug-only proof: real cold boot before the first unlock. -->
         <receiver
             android:name=".P0DirectBootReceiver"

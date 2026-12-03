@@ -40,7 +40,7 @@ class SocksForegroundService : Service() {
     }
 
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private var keystoreTunnelManager: KeystoreSshTunnelManager? = null
+    private var transportSupervisor: TransportProcessSupervisor? = null
     private var stopJob: Job? = null
     private var stopStartId = 0
     private var resetPending = false
@@ -68,7 +68,7 @@ class SocksForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        if (keystoreTunnelManager != null && stopJob == null) return START_STICKY
+        if (transportSupervisor != null && stopJob == null) return START_STICKY
 
         // A startForegroundService() request must be promoted promptly even
         // when the stored profile is absent/corrupt or desired_running is false.
@@ -125,7 +125,7 @@ class SocksForegroundService : Service() {
     private fun startKeystoreTunnel(profile: DirectBootTunnelProfile.Config): Int {
         try {
             val app = applicationContext
-            val manager = KeystoreSshTunnelManager(app, profile,
+            val manager = TransportProcessSupervisor(app, profile,
                 Aap2Ports.LOCAL_SOCKS5, shouldRun = {
                     DirectBootTunnelProfile.wantsConnection(app)
                 })
@@ -134,17 +134,17 @@ class SocksForegroundService : Service() {
             // manager cannot overwrite the replacement's durable status.
             manager.onProblem = { reason ->
                 serviceScope.launch {
-                    if (!destroyed && keystoreTunnelManager === manager && stopJob == null)
+                    if (!destroyed && transportSupervisor === manager && stopJob == null)
                         ConnectionIssueStore.report(this@SocksForegroundService, reason)
                 }
             }
             manager.onHealthy = {
                 serviceScope.launch {
-                    if (!destroyed && keystoreTunnelManager === manager && stopJob == null)
+                    if (!destroyed && transportSupervisor === manager && stopJob == null)
                         ConnectionIssueStore.clear(this@SocksForegroundService)
                 }
             }
-            keystoreTunnelManager = manager
+            transportSupervisor = manager
             ConnectionStateHolder.setState(ConnectionState.CONNECTING)
             ConnectionStateHolder.setTrafficBytes(0, 0)
             DiagnosticEvents.event(DiagnosticEvents.Code.SERVICE_START)
@@ -154,7 +154,7 @@ class SocksForegroundService : Service() {
         } catch (e: Exception) {
             Log.e("AAP2", "BOOT_TUNNEL_FAILED " + e.javaClass.simpleName)
             ConnectionIssueStore.report(this, ConnectionIssueStore.Reason.SERVICE)
-            keystoreTunnelManager?.destroy()
+            transportSupervisor?.destroy()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -182,14 +182,14 @@ class SocksForegroundService : Service() {
             if (stopTimedOut) EnrollmentReset.failed()
             else if (disabled) resetPending = true
         }
-        val retirement = keystoreTunnelManager?.destroy()
+        val retirement = transportSupervisor?.destroy()
         ConnectionStateHolder.setState(ConnectionState.DISCONNECTING)
         if (stopJob != null) return
         stopTimedOut = false
         val work = serviceScope.launch(start = CoroutineStart.LAZY) {
             val complete = withTimeoutOrNull(STOP_TIMEOUT_MS) {
                 retirement?.join()
-                KeystoreSshTunnelManager.withIdleTransport { }
+                TransportProcessSupervisor.withIdleTransport { }
                 true
             } == true
             if (!complete) {
@@ -203,12 +203,12 @@ class SocksForegroundService : Service() {
                 // Retain the same retirement. No repeated cancellation
                 // workers and no key deletion after a timed-out RESET.
                 retirement?.join()
-                KeystoreSshTunnelManager.withIdleTransport { }
+                TransportProcessSupervisor.withIdleTransport { }
             }
-            keystoreTunnelManager = null
+            transportSupervisor = null
             if (resetPending) {
                 try {
-                    KeystoreSshTunnelManager.withIdleTransport {
+                    TransportProcessSupervisor.withIdleTransport {
                         check(!DirectBootTunnelProfile.wantsConnection(this@SocksForegroundService))
                         EnrollmentReset.clearLocalCredentials(this@SocksForegroundService)
                     }
@@ -265,8 +265,8 @@ class SocksForegroundService : Service() {
     override fun onDestroy() {
         LiveTransportDiagnostics.serviceDestroyed(epoch)
         destroyed = true
-        val retirement = keystoreTunnelManager?.destroy()
-        keystoreTunnelManager = null
+        val retirement = transportSupervisor?.destroy()
+        transportSupervisor = null
         if (resetPending) EnrollmentReset.failed()
         serviceScope.cancel()
         // A replacement service may already be requested. Keep retirement
@@ -276,7 +276,7 @@ class SocksForegroundService : Service() {
             ConnectionStateHolder.setState(ConnectionState.DISCONNECTING)
             completionScope.launch {
                 retirement?.join()
-                KeystoreSshTunnelManager.withIdleTransport { }
+                TransportProcessSupervisor.withIdleTransport { }
                 if (serviceEpoch == retiredEpoch) {
                     ConnectionStateHolder.setState(ConnectionState.DISCONNECTED)
                     ConnectionStateHolder.setTrafficBytes(0, 0)

@@ -40,8 +40,8 @@ internal object DiagnosticReport {
 
     fun capture(context: Context): View {
         val live = LiveTransportDiagnostics.snapshot()
-        val user = BoundedDnsResolver.user.snapshot()
-        val ssh = BoundedDnsResolver.ssh.snapshot()
+        val user = live.userDns ?: BoundedDnsResolver.user.snapshot()
+        val ssh = live.sshDns ?: BoundedDnsResolver.ssh.snapshot()
         val writer = DiagnosticEvents.counters()
         val zone = TimeZone.getDefault()
         val wall = System.currentTimeMillis()
