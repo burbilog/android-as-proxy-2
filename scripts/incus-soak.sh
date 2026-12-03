@@ -27,7 +27,7 @@ target="local:$name"
 tag=aap2-incus-soak-v1
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 ic() { incus --project default "$@"; }
-guest() { ic exec "$target" -- "$@"; }
+guest() { ic exec "$target" --mode=non-interactive -- "$@"; }
 owned() {
   [ "$(ic config get "$target" user.aap2.soak)" = "$tag" ] ||
     die "Refusing unmanaged instance $target"
@@ -50,7 +50,7 @@ collect() {
     existing=()
     for p in "${files[@]}"; do [[ ! -e "$p" ]] || existing+=("$p"); done
     (("${#existing[@]}" > 0))
-    tar --ignore-failed-read -czf - "${existing[@]}"
+    tar -czf - "${existing[@]}"
   ' > "$tmp"; then
     rm -f -- "$tmp"
     die 'Collection failed; instance preserved'
