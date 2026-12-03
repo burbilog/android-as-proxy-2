@@ -59,7 +59,7 @@ case "$action" in
       rc=$?
       trap - EXIT
       printf 'exit=%s finished_utc=%s\n' "$rc" "$(date -u +%FT%TZ)" > "$lab/result"
-      # Retain a failed emulator for diagnosis; successful test needs no live emulator.
+      # Preserve the instance and evidence on failure; systemd may stop its emulator.
       if [ "$rc" = 0 ]; then adb -s emulator-5554 emu kill >/dev/null 2>&1 || true; fi
       exit "$rc"
     }
