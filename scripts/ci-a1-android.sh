@@ -393,7 +393,20 @@ wait "$TEST_PID"
 # released its instrumentation session. The child must die on STOP and on
 # parent Binder death, and read the existing Keystore key without exporting it.
 # Capture the child's real importance/PSS while it is still bound by the parent FGS.
+# Read fresh test-owned structured measurements immediately, before later
+# instrumentation runs can overwrite the finite logcat ring buffer.
+adb shell -T "run-as $PKG rm -f files/a1-ci-transport-attach.json files/a1-ci-transport-blocked-worker.json"
 run_test measureActiveTransportChildWhileParentForegroundServiceRuns "$TRANSPORT_TEST"
+adb shell -T "run-as $PKG cat files/a1-ci-transport-attach.json" > "/tmp/aap2-transport-attach-$SDK_LEVEL.json"
+python3 - "/tmp/aap2-transport-attach-$SDK_LEVEL.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    m = json.load(f)
+assert m["parent_fgs_active"] is True
+assert m["test_attach_bind_ms"] >= 0 and m["child_pid"] > 0 and m["child_pss_kb"] > 0
+assert 0 <= m["parent_importance"] <= 125 and 0 <= m["child_importance"] <= 300
+print("A1 transport attach measurements:", m)
+PY
 # The enrolled foreground supervisor already owns :transport. Stop it cleanly
 # before standalone lifecycle tests so they do not race or steal its Binder
 # ownership; then explicitly reconnect with the same profile and Keystore key.
@@ -403,19 +416,18 @@ run_test childRejectsStaleGenerationAndSecondParentAttachment "$TRANSPORT_TEST"
 run_test androidRebindsAfterChildDeathAndParentMustUnbindTheNewInstance "$TRANSPORT_TEST"
 run_test repeatedBindUnbindCyclesReleaseEveryChildProcess "$TRANSPORT_TEST"
 run_test blockedWorkerDoesNotPreventStopAndEmergencyWatchdog "$TRANSPORT_TEST"
+adb shell -T "run-as $PKG cat files/a1-ci-transport-blocked-worker.json" > "/tmp/aap2-transport-blocked-worker-$SDK_LEVEL.json"
+python3 - "/tmp/aap2-transport-blocked-worker-$SDK_LEVEL.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    m = json.load(f)
+assert m["child_died"] is True and 0 <= m["blocked_worker_stop_to_death_ms"] < 2000
+print("A1 blocked worker measurements:", m)
+PY
 run_test childSelfTerminatesWhenItsParentLifetimeTokenDies "$TRANSPORT_TEST"
 run_test resumeForegroundSupervisorAfterStandaloneChildLifecycleTests "$TRANSPORT_TEST"
-# Emit process metrics from instrumentation; log text is diagnostic only and
-# is never used by CI as a state oracle. Require the measurements to be present
-# so a green process-boundary suite cannot silently omit its feasibility data.
-TRANSPORT_LOGS=$(adb logcat -d -s AAP2-TRANSPORT-P0)
-printf '%s\n' "$TRANSPORT_LOGS"
-for marker in 'TEST_ATTACH_BIND_MS=' 'CHILD_PSS_KB=' 'CHILD_IMPORTANCE=' 'BLOCKED_WORKER_STOP_TO_DEATH_MS='; do
-  grep -q "$marker" <<<"$TRANSPORT_LOGS" || {
-    echo "Missing transport process measurement: $marker" >&2
-    exit 1
-  }
-done
+# Logcat is supplemental evidence, not an acceptance oracle.
+adb logcat -d -s AAP2-TRANSPORT-P0 > "/tmp/aap2-transport-boundary-$SDK_LEVEL.log" || true
 
 cp app/build/outputs/apk/github/debug/app-github-debug.apk /tmp/aap2-a1-v20000.apk
 AAP2_VERSION_CODE=20001 AAP2_VERSION_NAME=2.0.1-ci-upgrade \

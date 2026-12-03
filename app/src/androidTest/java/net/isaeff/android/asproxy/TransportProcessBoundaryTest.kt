@@ -28,6 +28,8 @@ import org.junit.runner.RunWith
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.io.File
+import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -283,6 +285,17 @@ class TransportProcessBoundaryTest {
             val childImportance = processImportance(childPid)
             assertTrue("Bound child must not be cached while parent FGS is active: $childImportance",
                 childImportance in 0..ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE)
+            assertTrue("Child PSS must be available: $childPssKb", childPssKb > 0)
+            File(context.filesDir, "a1-ci-transport-attach.json").writeText(
+                JSONObject()
+                    .put("parent_fgs_active", true)
+                    .put("test_attach_bind_ms", bindDurationMs)
+                    .put("parent_importance", parentImportance)
+                    .put("child_pid", childPid)
+                    .put("child_pss_kb", childPssKb)
+                    .put("child_importance", childImportance)
+                    .toString()
+            )
             Log.i("AAP2-TRANSPORT-P0",
                 "PARENT_FGS_ACTIVE=true TEST_ATTACH_BIND_MS=$bindDurationMs " +
                     "PARENT_IMPORTANCE=$parentImportance CHILD_PID=$childPid " +
@@ -606,6 +619,12 @@ class TransportProcessBoundaryTest {
             assertTrue(
                 "Emergency watchdog did not kill child within 2 seconds with a blocked worker",
                 childDied && stopToDeathMs < 2_000
+            )
+            File(context.filesDir, "a1-ci-transport-blocked-worker.json").writeText(
+                JSONObject()
+                    .put("child_died", childDied)
+                    .put("blocked_worker_stop_to_death_ms", stopToDeathMs)
+                    .toString()
             )
         } finally {
             unbindAndAwaitReboundDeath(child)
