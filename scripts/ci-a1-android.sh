@@ -1611,6 +1611,9 @@ def read(path):
     with open(path, encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 rows, monitor = map(read, sys.argv[1:])
+# Optional soak has its own active/settled resource gate. This analyzer
+# covers only the original network/LMK phase.
+rows = [r for r in rows if not r["host_label"].startswith("soak_")]
 by_label = {r["host_label"]: r for r in rows}
 def metrics(row, role):
     v = row[role + "_rss_threads_fds"]

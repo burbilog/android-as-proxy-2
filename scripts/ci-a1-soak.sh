@@ -33,6 +33,18 @@ PY
   return 1
 }
 
+# Inventory actual Linux thread names. Do not mistake cached idle workers
+# for stuck SSH channels, and do not accept a missing /proc read.
+soak_threads() {
+  local label="$1" pid
+  pid=$(process_pid "$PKG.transport") || return 1
+  single_pid "$pid" || return 1
+  timeout 10 adb shell -T "for f in /proc/$pid/task/*/comm; do cat \"\$f\" || exit 1; done" |
+    tr -d '\r' > "$SOAK_DIR/$label.threads.txt" || return 1
+  [ -s "$SOAK_DIR/$label.threads.txt" ] || return 1
+  [ "$(process_pid "$PKG.transport")" = "$pid" ] || return 1
+}
+
 soak_r14() {
   local label="$1" prefix="$SOAK_DIR/$1" ok=1 evidence=0 i
   # One fresh synthetic target/log per batch, so operation IDs cannot
@@ -83,6 +95,32 @@ PY
   wait "$CHAOS_PID" || true
   CHAOS_PID=''
   soak_event "PASS R14 $label pairs=20"
+  # The SOCKS executor has 128 bounded workers with a 60-second core
+  # idle timeout. Sample the burst, then leave the data plane untouched
+  # for 75 seconds before checking the same child and empty registry.
+  local settled_pid
+  settled_pid=$(process_pid "$PKG.transport")
+  single_pid "$settled_pid"
+  soak_threads "$label.burst"
+  soak_sample "r14_${label}_burst"
+  sleep 75
+  assert_parent_unchanged
+  [ "$(process_pid "$PKG.transport")" = "$settled_pid" ]
+  soak_threads "$label.idle"
+  soak_sample "r14_${label}_idle"
+  python3 - "$SOAK_DIR/$label.idle.threads.txt" "$NETWORK_FILE" <<'PY'
+import json, sys
+names = open(sys.argv[1]).read().splitlines()
+# Linux comm is truncated to 15 characters; numeric worker names retain
+# their AAP2-socks- prefix. Listener and scanner are deliberately excluded.
+workers = [n for n in names if n.startswith("AAP2-socks-") and n[11:12].isdigit()]
+assert not workers, ("SOCKS pool threads did not expire", workers)
+with open(sys.argv[2]) as source:
+    row = json.loads(list(source)[-1])
+assert row["phase"] == "READY" and row["socks_free"] == row["socks_limit"] == 64
+assert row["socks_tasks"] == 0 and row["forwarded_sockets"] == 0
+PY
+  soak_event "PASS idle $label workers=0"
 }
 
 soak_kill() {
@@ -250,17 +288,25 @@ faults = Counter(event.split()[-1] for _, event in events if event.startswith("P
 expected = Counter({k: duration // 1200 for k in ("SIGKILL", "blackhole", "doze", "airplane")})
 assert faults == expected, (faults, expected)
 rows = [r for r in map(json.loads, open(sys.argv[3])) if r["host_label"].startswith("soak_")]
-assert rows[0]["host_label"] == "soak_baseline" and rows[-1]["host_label"] == "soak_end"
+assert rows[0]["host_label"] == "soak_baseline" and rows[-1]["host_label"] == "soak_r14_end_idle"
 assert len({r["parent_pid"] for r in rows}) == 1
 for role in ("parent", "child"):
     vals = [tuple(map(int, r[role+"_rss_threads_fds"].split(","))) for r in rows
             if r[role+"_rss_threads_fds"] not in ("absent", "gone")]
     assert vals and all(len(v) == 3 and min(v) > 0 for v in vals)
     base, end, high = vals[0], vals[-1], tuple(max(v[i] for v in vals) for i in range(3))
-    assert high[1] <= base[1]+8 and high[2] <= base[2]+24, (role, base, end, high)
+    assert high[2] <= base[2]+24, (role, base, end, high)
+    if role == "parent":
+        assert high[1] <= base[1]+8, (role, base, end, high)
+    else:
+        idle = [tuple(map(int, r["child_rss_threads_fds"].split(","))) for r in rows
+                if r["host_label"].startswith("soak_r14_") and r["host_label"].endswith("_idle")]
+        assert idle and all(v[1] <= base[1]+8 for v in idle), (base, idle)
+        print("A1 SOAK child settled thread counts", [v[1] for v in idle])
     print("A1 SOAK", role, "RSS/threads/FD baseline/end/max", base, end, high)
 batches = sum(event.startswith("PASS R14 ") for _, event in events)
 assert batches >= 2 + sum(expected.values())
+assert sum(event.startswith("PASS idle ") for _, event in events) == batches
 print("A1 SOAK scheduled faults", dict(faults), "strict R14 connections", batches*40)
 PY
   soak_event "PASS duration=$(( $(soak_now) - SOAK_START ))"
