@@ -184,6 +184,7 @@ soak_doze_fail() {
   timeout 15 adb shell dumpsys battery > "$prefix.battery.txt" 2>&1 || true
   timeout 15 adb shell am get-inactive --user 0 "$PKG" > "$prefix.inactive.txt" 2>&1 || true
   timeout 15 adb shell am get-standby-bucket --user 0 "$PKG" > "$prefix.bucket.txt" 2>&1 || true
+  timeout 20 adb shell dumpsys usagestats appstandby > "$prefix.appstandby.txt" 2>&1 || true
   timeout 15 adb logcat -d -s AAP2-DIAG:I > "$prefix.android-diag.txt" 2>&1 || true
   network_sample "soak_doze_failure" > "$prefix.snapshot.json" 2>&1 || true
   fault_evidence
@@ -191,18 +192,40 @@ soak_doze_fail() {
 }
 
 soak_doze() {
-  local i deadline hold_start deep inactive
+  local deadline hold_start deep inactive stable_since now
   # Match the order in the original, validated A1 Doze scenario.
   timeout 10 adb shell dumpsys deviceidle force-idle >/dev/null ||
     soak_doze_fail force-idle
   timeout 10 adb shell dumpsys battery unplug >/dev/null ||
     soak_doze_fail battery-unplug
+  # App Standby updates and battery broadcasts are asynchronous. On API 34
+  # run #444 saw Idle=true followed by Idle=false just 67 ms later, while
+  # deep Doze stayed forced and all external power flags were false.
+  # Allow the setup to settle before the measurement; never reapply a
+  # restriction after the hold has begun.
+  sleep 5
+  deadline=$(( $(soak_now) + 30 ))
+  stable_since=-1
   timeout 10 adb shell am set-inactive --user 0 "$PKG" true >/dev/null ||
     soak_doze_fail set-inactive
-  for i in $(seq 1 30); do
-    if soak_idle_state entering; then break; fi
+  while [ "$(soak_now)" -lt "$deadline" ]; do
+    assert_parent_unchanged || soak_doze_fail parent-changed-during-entry
+    if soak_idle_state entering; then
+      now=$(soak_now)
+      if [ "$stable_since" = -1 ]; then stable_since=$now; fi
+      if [ "$((now - stable_since))" -ge 5 ]; then break; fi
+    else
+      stable_since=-1
+      # This is fault setup, not recovery and not part of the measured hold.
+      # Record every application of the fixture; do not reset Doze itself.
+      soak_event 'INFO doze entry retry set-inactive'
+      timeout 10 adb shell am set-inactive --user 0 "$PKG" true >/dev/null ||
+        soak_doze_fail set-inactive
+    fi
     sleep 1
   done
+  [ "$stable_since" != -1 ] && [ "$(( $(soak_now) - stable_since ))" -ge 5 ] ||
+    soak_doze_fail entry-stability
   soak_idle_state entered || soak_doze_fail entry-state
   hold_start=$(soak_now)
   while [ "$(( $(soak_now) - hold_start ))" -lt 60 ]; do
