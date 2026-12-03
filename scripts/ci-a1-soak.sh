@@ -161,33 +161,80 @@ soak_blackhole() {
   soak_ready
 }
 
-soak_idle_active() {
-  local deep inactive
-  deep=$(adb shell dumpsys deviceidle get deep | tr -d '\r' | tail -1) || return 1
-  inactive=$(adb shell am get-inactive --user 0 "$PKG" | tr -d '\r') || return 1
-  [[ "$deep" == IDLE || "$deep" == IDLE_MAINTENANCE ]] && [[ "$inactive" == *Idle=true* ]]
+# Capture both state oracles, plus the full Android dumps on failure.
+# Never re-force idle during the required observation interval.
+soak_idle_state() {
+  local label="$1" deep inactive battery
+  deep=$(timeout 10 adb shell dumpsys deviceidle get deep | tr -d '\r' | tail -1) || return 1
+  inactive=$(timeout 10 adb shell am get-inactive --user 0 "$PKG" | tr -d '\r') || return 1
+  battery=$(timeout 10 adb shell dumpsys battery | tr -d '\r' |
+    awk '/(AC|USB|Wireless|Dock) powered:/ {print}') || return 1
+  printf '%s\t%s\tdeep=%s\tinactive=%s\tpower=%s\n' \
+    "$(( $(soak_now) - SOAK_START ))" "$label" "$deep" "$inactive" "$(tr '\n' ';' <<<"$battery")" |
+    tee -a "$SOAK_DIR/doze-states.tsv"
+  [[ "$deep" == IDLE || "$deep" == IDLE_MAINTENANCE ]] &&
+    [[ "$inactive" == *Idle=true* ]] &&
+    [ -n "$battery" ] && ! grep -q 'powered: true' <<<"$battery"
+}
+
+soak_doze_fail() {
+  local reason="$1" prefix="$SOAK_DIR/doze-failure-$(soak_now)"
+  soak_event "FAIL doze $reason"
+  timeout 15 adb shell dumpsys deviceidle > "$prefix.deviceidle.txt" 2>&1 || true
+  timeout 15 adb shell dumpsys battery > "$prefix.battery.txt" 2>&1 || true
+  timeout 15 adb shell am get-inactive --user 0 "$PKG" > "$prefix.inactive.txt" 2>&1 || true
+  timeout 15 adb shell am get-standby-bucket --user 0 "$PKG" > "$prefix.bucket.txt" 2>&1 || true
+  timeout 15 adb logcat -d -s AAP2-DIAG:I > "$prefix.android-diag.txt" 2>&1 || true
+  network_sample "soak_doze_failure" > "$prefix.snapshot.json" 2>&1 || true
+  fault_evidence
+  exit 1
 }
 
 soak_doze() {
-  local i deadline
-  adb shell dumpsys battery unplug >/dev/null
-  adb shell dumpsys deviceidle force-idle >/dev/null
-  adb shell am set-inactive --user 0 "$PKG" true >/dev/null
+  local i deadline hold_start deep inactive
+  # Match the order in the original, validated A1 Doze scenario.
+  timeout 10 adb shell dumpsys deviceidle force-idle >/dev/null ||
+    soak_doze_fail force-idle
+  timeout 10 adb shell dumpsys battery unplug >/dev/null ||
+    soak_doze_fail battery-unplug
+  timeout 10 adb shell am set-inactive --user 0 "$PKG" true >/dev/null ||
+    soak_doze_fail set-inactive
   for i in $(seq 1 30); do
-    if soak_idle_active; then break; fi
+    if soak_idle_state entering; then break; fi
     sleep 1
   done
-  soak_idle_active
-  sleep 60
-  soak_idle_active
+  soak_idle_state entered || soak_doze_fail entry-state
+  hold_start=$(soak_now)
+  while [ "$(( $(soak_now) - hold_start ))" -lt 60 ]; do
+    sleep 5
+    soak_idle_state holding || soak_doze_fail lost-idle-or-standby
+    assert_parent_unchanged || soak_doze_fail parent-changed
+  done
+  soak_idle_state held-60s || soak_doze_fail final-idle-state
   restore_device_idle
+  deadline=$(( $(soak_now) + 30 ))
+  while [ "$(soak_now)" -lt "$deadline" ]; do
+    deep=$(timeout 10 adb shell dumpsys deviceidle get deep | tr -d '\r' | tail -1) ||
+      soak_doze_fail read-restored-deep
+    inactive=$(timeout 10 adb shell am get-inactive --user 0 "$PKG" | tr -d '\r') ||
+      soak_doze_fail read-restored-standby
+    if [[ "$deep" != IDLE && "$deep" != IDLE_MAINTENANCE && "$inactive" == *Idle=false* ]]; then break; fi
+    sleep 1
+  done
+  printf '%s\t%s\tdeep=%s\tinactive=%s\n' "$(( $(soak_now) - SOAK_START ))" restored "$deep" "$inactive" |
+    tee -a "$SOAK_DIR/doze-states.tsv"
+  [[ "$deep" != IDLE && "$deep" != IDLE_MAINTENANCE && "$inactive" == *Idle=false* ]] ||
+    soak_doze_fail restore-state
   deadline=$(( $(soak_now) + 120 ))
   while [ "$(soak_now)" -lt "$deadline" ]; do
-    assert_parent_unchanged
-    if payload_ok; then soak_ready; return; fi
+    assert_parent_unchanged || soak_doze_fail parent-changed-after-idle
+    if payload_ok; then
+      soak_ready || soak_doze_fail capacity-after-idle
+      return 0
+    fi
     sleep 1
   done
-  return 1
+  soak_doze_fail payload-recovery-timeout
 }
 
 run_transport_soak() {
