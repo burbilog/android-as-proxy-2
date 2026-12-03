@@ -15,6 +15,8 @@ RUNNER="${PKG}.test/androidx.test.runner.AndroidJUnitRunner"
 TEST=net.isaeff.android.asproxy.A1EnrollmentIntegrationTest
 TRANSPORT_TEST=net.isaeff.android.asproxy.TransportProcessBoundaryTest
 STATE=/tmp/aap2-a1-ci
+SOAK_SECONDS=${AAP2_SOAK_SECONDS:-0}
+case "$SOAK_SECONDS" in 0|1200|10800) ;; *) echo "Invalid A1 soak duration: $SOAK_SECONDS" >&2; exit 2 ;; esac
 
 sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" init
 adb install -r app/build/outputs/apk/github/debug/app-github-debug.apk >/dev/null
@@ -42,7 +44,7 @@ run_test() {
   local timeout_seconds="${3:-180}"
   local output
   output=$(timeout "$timeout_seconds" adb shell am instrument -w \
-    -e class "${test_class}#${method}" "$RUNNER")
+    -e class "${test_class}#${method}" -e aap2SoakSeconds "$SOAK_SECONDS" "$RUNNER")
   printf '%s\n' "$output"
   grep -q 'OK (1 test)' <<<"$output" || {
     echo "A1 instrumentation FAILED: $method" >&2
@@ -743,6 +745,11 @@ wait_payload_after_network() {
     tail -n 100 >&2 || true
   fault_evidence >&2 || true
 
+  if [ "${SOAK_ACTIVE:-0}" = 1 ]; then
+    # Preserve the failing state; no manual recovery in the soak.
+    return 1
+  fi
+
   # Diagnostic control: explicitly retire ONLY this disposable fixture's
   # approved SSH session through aap2ctl's pidfd-validated restart. This is
   # deliberately after the automatic-recovery deadline and cannot turn the
@@ -1145,7 +1152,7 @@ FAULT_ADB_ROOT=1
 timeout 30 adb root
 timeout 30 adb wait-for-device
 [ "$(adb shell id -u | tr -d '\r')" = 0 ]
-run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" 4500 &
+run_test a1_3b_packageReplaceNeverOverridesExplicitDisconnect "$TEST" "$((4500 + SOAK_SECONDS + (SOAK_SECONDS > 0 ? 300 : 0)))" &
 TEST_PID=$!
 # Wait for the test to actually stop and reconnect the service before curl.
 # Without this handshake, the host could curl through the OLD listener
@@ -1572,6 +1579,12 @@ assert_parent_unchanged
 payload_ok
 network_sample lmk_after >/dev/null || exit 1
 echo "A1 PASS: LMK-like SIGKILL child=$LMK_OLD->$LMK_NEW payload_recovery_seconds=$LMK_PAYLOAD_SECONDS"
+
+# Optional unattended soak keeps the same enrollment, parent and monitor.
+if [ "$SOAK_SECONDS" -gt 0 ]; then
+  source "$ROOT/scripts/ci-a1-soak.sh"
+  run_transport_soak
+fi
 
 # Release the monitor only after all network and memory-pressure checks pass.
 adb shell -T "run-as $PKG touch files/a1-ci-network-monitor-release"

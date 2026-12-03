@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# Sourced only by the disposable A1 E2E harness, with its cleanup trap,
+# root adbd, live structured monitor and existing server enrollment.
+# No production configuration or app code changes.
+soak_now() {
+  python3 -c 'import time; print(int(time.monotonic()))'
+}
+
+soak_event() {
+  printf '%s\t%s\n' "$(( $(soak_now) - SOAK_START ))" "$*" | tee -a "$SOAK_DIR/events.tsv"
+}
+
+soak_sample() {
+  network_sample "soak_$1" >/dev/null
+}
+
+soak_ready() {
+  local deadline=$(( $(soak_now) + 120 )) snapshot
+  while [ "$(soak_now)" -lt "$deadline" ]; do
+    assert_parent_unchanged || return 1
+    snapshot=$(network_snapshot) || return 1
+    if python3 - "$snapshot" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+sys.exit(not (s.get("phase") == "READY" and s.get("socks_free") == s.get("socks_limit") == 64))
+PY
+    then
+      return 0
+    fi
+    sleep 1
+  done
+  echo 'A1 soak: READY/full capacity not restored' >&2
+  return 1
+}
+
+soak_r14() {
+  local label="$1" prefix="$SOAK_DIR/$1" ok=1 evidence=0 i
+  # One fresh synthetic target/log per batch, so operation IDs cannot
+  # collide with earlier observations. Do not restart SSH or the app.
+  python3 "$ROOT/scripts/rc3-chaos.py" serve > "$prefix.target.jsonl" 2>&1 &
+  CHAOS_PID=$!
+  for i in $(seq 1 50); do
+    if grep -q '"event": "target_ready"' "$prefix.target.jsonl"; then break; fi
+    kill -0 "$CHAOS_PID" || return 1
+    sleep 0.1
+  done
+  grep -q '"event": "target_ready"' "$prefix.target.jsonl" || return 1
+  sudo timeout --signal=INT 360 sh -c 'printf "%s\n" "$$" >&2; exec tcpdump "$@"' sh \
+    -i lo -nn -tt -S -l -s 96 "tcp and (port $PORT or port 18888)" \
+    > "$prefix.tcp.txt" 2> "$prefix.tcp.stderr" &
+  R14_TRACE_JOB=$!
+  R14_CAPTURE_PID=''
+  for i in $(seq 1 50); do
+    R14_CAPTURE_PID=$(head -n 1 "$prefix.tcp.stderr" || true)
+    if single_pid "$R14_CAPTURE_PID" && grep -q 'listening on lo' "$prefix.tcp.stderr"; then break; fi
+    sleep 0.1
+  done
+  single_pid "$R14_CAPTURE_PID" && grep -q 'listening on lo' "$prefix.tcp.stderr" || return 1
+  python3 "$ROOT/scripts/rc3-chaos.py" half-close --port "$PORT" --target 10.0.2.2 \
+    --half-close-rounds 20 > "$prefix.client.jsonl" || ok=0
+  for i in $(seq 1 50); do
+    if python3 - "$prefix.target.jsonl" <<'PY'
+import json, sys
+from collections import Counter
+expected = Counter((0xFFFFFFFE - 2*i, "client_first") for i in range(20))
+expected.update((0xFFFFFFFF - 2*i, "target_first") for i in range(20))
+with open(sys.argv[1]) as source:
+    observed = Counter((r["op"], r["mode"]) for r in map(json.loads, source)
+                       if r["event"] == "target_verified")
+sys.exit(observed != expected)
+PY
+    then evidence=1; break; fi
+    sleep 0.2
+  done
+  stop_r14_trace
+  if [ "$ok" != 1 ] || [ "$evidence" != 1 ]; then
+    adb logcat -d -s AAP2-DIAG:I > "$prefix.android-diag.txt" || true
+    fault_evidence
+    soak_event "FAIL R14 $label client=$ok target=$evidence"
+    return 1
+  fi
+  kill "$CHAOS_PID"
+  wait "$CHAOS_PID" || true
+  CHAOS_PID=''
+  soak_event "PASS R14 $label pairs=20"
+}
+
+soak_kill() {
+  local old before after
+  old=$(process_pid "$PKG.transport")
+  single_pid "$old"
+  before=$(network_snapshot)
+  adb shell -T "test \"\$(pidof $PKG.transport)\" = \"$old\" && test \"\$(pidof $PKG)\" = \"$PARENT_PID\" && kill -KILL $old"
+  await_replacement_payload "$old"
+  soak_ready
+  after=$(network_snapshot)
+  python3 - "$before" "$after" <<'PY'
+import json, sys
+before, after = map(json.loads, sys.argv[1:])
+sys.exit(after["process_attempts"] != before["process_attempts"] + 1)
+PY
+}
+
+soak_blackhole() {
+  local old current deadline
+  old=$(process_pid "$PKG.transport")
+  single_pid "$old"
+  sudo iptables -I INPUT 1 "${BLACKHOLE_RULE[@]}"
+  deadline=$(( $(soak_now) + 100 ))
+  while [ "$(soak_now)" -lt "$deadline" ]; do
+    assert_parent_unchanged
+    current=$(process_pid "$PKG.transport")
+    if [ -n "$current" ]; then single_pid "$current"; fi
+    soak_sample "blackhole_$(soak_now)"
+    if [ "$current" != "$old" ]; then break; fi
+    sleep 5
+  done
+  [ "$current" != "$old" ]
+  sudo iptables -C INPUT "${BLACKHOLE_RULE[@]}"
+  if payload_ok; then echo 'A1 soak: payload succeeded during blackhole' >&2; return 1; fi
+  clear_blackhole
+  await_replacement_payload "$old"
+  soak_ready
+}
+
+soak_idle_active() {
+  local deep inactive
+  deep=$(adb shell dumpsys deviceidle get deep | tr -d '\r' | tail -1) || return 1
+  inactive=$(adb shell am get-inactive --user 0 "$PKG" | tr -d '\r') || return 1
+  [[ "$deep" == IDLE || "$deep" == IDLE_MAINTENANCE ]] && [[ "$inactive" == *Idle=true* ]]
+}
+
+soak_doze() {
+  local i deadline
+  adb shell dumpsys battery unplug >/dev/null
+  adb shell dumpsys deviceidle force-idle >/dev/null
+  adb shell am set-inactive --user 0 "$PKG" true >/dev/null
+  for i in $(seq 1 30); do
+    if soak_idle_active; then break; fi
+    sleep 1
+  done
+  soak_idle_active
+  sleep 60
+  soak_idle_active
+  restore_device_idle
+  deadline=$(( $(soak_now) + 120 ))
+  while [ "$(soak_now)" -lt "$deadline" ]; do
+    assert_parent_unchanged
+    if payload_ok; then soak_ready; return; fi
+    sleep 1
+  done
+  return 1
+}
+
+run_transport_soak() {
+  local started deadline now cycle offset fault label kind before next_sample next_r14
+  SOAK_ACTIVE=1
+  SOAK_DIR="/tmp/aap2-soak-$SDK_LEVEL"
+  mkdir -p "$SOAK_DIR"
+  SOAK_START=$(soak_now)
+  deadline=$((SOAK_START + SOAK_SECONDS))
+  printf 'elapsed_seconds\tevent\n' > "$SOAK_DIR/events.tsv"
+  soak_event "START duration=$SOAK_SECONDS parent=$PARENT_PID"
+  soak_ready
+  payload_ok
+  soak_sample baseline
+  soak_r14 baseline
+  # Deterministic 20-minute cycle. Faults are serial, not concurrent
+  # with probes. Scheduled offsets are earliest start times, not claims
+  # that a preceding slow recovery cannot delay the next event.
+  next_sample=$((SOAK_START + 30))
+  next_r14=$((SOAK_START + 120))
+  for ((cycle=0; cycle<SOAK_SECONDS/1200; cycle++)); do
+    for offset in 60 240 420 600; do
+      started=$((SOAK_START + cycle*1200 + offset))
+      while [ "$(soak_now)" -lt "$started" ]; do
+        now=$(soak_now)
+        if [ "$now" -ge "$next_sample" ]; then
+          assert_parent_unchanged
+          payload_ok
+          soak_sample "healthy_${now}"
+          next_sample=$((now + 30))
+        fi
+        if [ "$now" -ge "$next_r14" ]; then
+          soak_r14 "periodic_${now}"
+          next_r14=$((now + 120))
+        fi
+        sleep 1
+      done
+      label="cycle_${cycle}_${offset}"
+      soak_ready
+      payload_ok
+      soak_sample "${label}_before"
+      case "$offset" in
+        60) fault=SIGKILL ;;
+        240) fault=blackhole ;;
+        420) fault=doze ;;
+        600) fault=airplane ;;
+      esac
+      soak_event "BEGIN $label $fault"
+      case "$fault" in
+        SIGKILL) soak_kill ;;
+        blackhole) soak_blackhole ;;
+        doze) soak_doze ;;
+        airplane)
+          before=$(network_snapshot)
+          kind=$(network_kind "$before")
+          [[ "$kind" == wifi || "$kind" == cellular ]]
+          run_airplane_outage 30 "soak_$label" "$kind"
+          ;;
+      esac
+      soak_ready
+      payload_ok
+      soak_sample "${label}_after"
+      soak_event "PASS $label $fault"
+      soak_r14 "$label"
+      next_r14=$(( $(soak_now) + 120 ))
+      next_sample=$(( $(soak_now) + 30 ))
+    done
+    # Preserve a real healthy observation window after the last fault.
+    started=$((SOAK_START + (cycle+1)*1200))
+    while [ "$(soak_now)" -lt "$started" ]; do
+      now=$(soak_now)
+      if [ "$now" -ge "$next_sample" ]; then
+        assert_parent_unchanged
+        payload_ok
+        soak_sample "healthy_${now}"
+        next_sample=$((now + 30))
+      fi
+      if [ "$now" -ge "$next_r14" ]; then
+        soak_r14 "periodic_${now}"
+        next_r14=$((now + 120))
+      fi
+      sleep 1
+    done
+  done
+  soak_ready
+  payload_ok
+  soak_sample end
+  soak_r14 end
+  [ "$(soak_now)" -ge "$deadline" ]
+  # A host time series and the separate one-second Android monitor are
+  # uploaded by the existing harness. Fail on any missed scheduled fault.
+  python3 - "$SOAK_DIR/events.tsv" "$SOAK_SECONDS" "$NETWORK_FILE" <<'PY'
+import json, sys
+from collections import Counter
+events = [line.rstrip().split("\t", 1) for line in open(sys.argv[1])][1:]
+duration = int(sys.argv[2])
+faults = Counter(event.split()[-1] for _, event in events if event.startswith("PASS cycle_"))
+expected = Counter({k: duration // 1200 for k in ("SIGKILL", "blackhole", "doze", "airplane")})
+assert faults == expected, (faults, expected)
+rows = [r for r in map(json.loads, open(sys.argv[3])) if r["host_label"].startswith("soak_")]
+assert rows[0]["host_label"] == "soak_baseline" and rows[-1]["host_label"] == "soak_end"
+assert len({r["parent_pid"] for r in rows}) == 1
+for role in ("parent", "child"):
+    vals = [tuple(map(int, r[role+"_rss_threads_fds"].split(","))) for r in rows
+            if r[role+"_rss_threads_fds"] not in ("absent", "gone")]
+    assert vals and all(len(v) == 3 and min(v) > 0 for v in vals)
+    base, end, high = vals[0], vals[-1], tuple(max(v[i] for v in vals) for i in range(3))
+    assert high[1] <= base[1]+8 and high[2] <= base[2]+24, (role, base, end, high)
+    print("A1 SOAK", role, "RSS/threads/FD baseline/end/max", base, end, high)
+batches = sum(event.startswith("PASS R14 ") for _, event in events)
+assert batches >= 2 + sum(expected.values())
+print("A1 SOAK scheduled faults", dict(faults), "strict R14 connections", batches*40)
+PY
+  soak_event "PASS duration=$(( $(soak_now) - SOAK_START ))"
+  SOAK_ACTIVE=0
+}

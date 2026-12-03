@@ -742,7 +742,11 @@ class A1EnrollmentIntegrationTest {
             // The host runs 35.5 minutes of outages plus handovers, recovery
             // probes and radio-state waits. Leave room for all bounded phases.
             // Keep below the host's 75-minute instrumentation timeout.
-            withTimeout(70 * 60 * 1000L) {
+            val soakSeconds = InstrumentationRegistry.getArguments()
+                .getString("aap2SoakSeconds", "0").toLong()
+            require(soakSeconds in setOf(0L, 1200L, 10800L))
+            val extraSeconds = if (soakSeconds > 0L) soakSeconds + 300L else 0L
+            withTimeout((70 * 60L + extraSeconds) * 1000L) {
                 while (!networkRelease.exists()) {
                     delay(1_000L)
                     if (!networkRelease.exists()) writeNetworkSnapshot()
