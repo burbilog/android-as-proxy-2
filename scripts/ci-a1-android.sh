@@ -4,7 +4,15 @@
 set -euo pipefail
 umask 077
 
-[ "${GITHUB_ACTIONS:-}" = true ] && [ "${AAP2_A1_DISPOSABLE:-}" = YES ] ||
+# Local execution is permitted only in a fresh, explicitly marked Incus lab.
+# The root-owned marker is created by the host lifecycle script, never by A1.
+aap2_local_lab() {
+  [ "$(systemd-detect-virt --container 2>/dev/null)" = lxc ] &&
+    [ "$(stat -c '%u:%a' /etc/aap2-disposable-lab 2>/dev/null)" = 0:444 ] &&
+    [ "$(cat /etc/aap2-disposable-lab)" = aap2-incus-soak-v1 ]
+}
+[ "${AAP2_A1_DISPOSABLE:-}" = YES ] &&
+  { [ "${GITHUB_ACTIONS:-}" = true ] || aap2_local_lab; } ||
   { echo 'A1 test refuses non-disposable runner' >&2; exit 2; }
 
 ROOT="$PWD"
@@ -16,9 +24,13 @@ TEST=net.isaeff.android.asproxy.A1EnrollmentIntegrationTest
 TRANSPORT_TEST=net.isaeff.android.asproxy.TransportProcessBoundaryTest
 STATE=/tmp/aap2-a1-ci
 SOAK_SECONDS=${AAP2_SOAK_SECONDS:-0}
-case "$SOAK_SECONDS" in 0|1200|10800) ;; *) echo "Invalid A1 soak duration: $SOAK_SECONDS" >&2; exit 2 ;; esac
+case "$SOAK_SECONDS" in
+  0|1200|10800) ;;
+  86400) aap2_local_lab || { echo '24h soak requires the disposable Incus lab' >&2; exit 2; } ;;
+  *) echo "Invalid A1 soak duration: $SOAK_SECONDS" >&2; exit 2 ;;
+esac
 
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" init
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" init
 adb install -r app/build/outputs/apk/github/debug/app-github-debug.apk >/dev/null
 adb install -r app/build/outputs/apk/androidTest/github/debug/app-github-debug-androidTest.apk >/dev/null
 # MainActivity requests notification permission on Android 13+. Grant it on
@@ -100,7 +112,7 @@ run_test a1_1_wrongPinnedHostRejectedBeforeAuthenticationOrKeyCreation
 # Exercise the real ten-minute TTL cleanup without waiting ten minutes:
 # in the disposable fixture only, backdate the new invitation, invoke real
 # S2 cleanup, then prove Android cannot enroll using its original PIN.
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" invite
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" invite
 SETUP_USER=$(sudo sed -n 's/^Setup username: //p' "$STATE/invite.txt")
 DISPLAY_CODE=$(sudo sed -n 's/^Phone activation code (type digits only): //p' "$STATE/invite.txt")
 CODE="${DISPLAY_CODE//-/}"
@@ -108,7 +120,7 @@ PIN="${CODE:6:10}"
 FINGERPRINT=$(sudo ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub -E sha256 | awk '{print $2}')
 [ "${#PIN}" = 10 ] && [ "${#CODE}" = 18 ] && [ -n "$SETUP_USER" ] && [ -n "$FINGERPRINT" ] || exit 1
 unset DISPLAY_CODE
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" expire
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" expire
 printf '%s\n%s\n%s\n' "$SETUP_USER" "$PIN" "$FINGERPRINT" |
   adb shell -T "run-as $PKG sh -c 'mkdir -p files && umask 077 && cat > files/a1-ci-expired-invitation && chmod 600 files/a1-ci-expired-invitation'"
 unset PIN CODE
@@ -116,7 +128,7 @@ run_test a1_1b_expiredPinCannotCreatePendingProfile
 
 # Invitation is created AFTER emulator boots. PIN is kept only in a
 # root-owned file and the debug application's temporary test sandbox.
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" invite
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" invite
 
 SETUP_USER=$(sudo sed -n 's/^Setup username: //p' "$STATE/invite.txt")
 DISPLAY_CODE=$(sudo sed -n 's/^Phone activation code (type digits only): //p' "$STATE/invite.txt")
@@ -231,9 +243,9 @@ wait_app_marker() {
   return 1
 }
 wait_app_marker a1-ci-ui-fingerprint-ready
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES \
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES \
   sh "$FIXTURE" "$SERVER" assert-not-uploaded
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES \
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES \
   sh "$FIXTURE" "$SERVER" watch-approve >/tmp/aap2-a1-ui-admin.log 2>&1 &
 WATCH_PID=$!
 adb shell -T "run-as $PKG touch files/a1-ci-ui-verified-go"
@@ -262,7 +274,7 @@ for i in $(seq 1 35); do
 done
 [ "$SUCCESS" = 1 ] || { echo 'No real HTTP through Compose-enrolled SOCKS5' >&2; exit 1; }
 echo 'A1 PASS: real Compose Verified click -> PIN/SFTP -> approve -> SSH -R -> SOCKS5 HTTP'
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES \
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES \
   sh "$FIXTURE" "$SERVER" revoke
 sleep 2
 if curl --noproxy '' --silent --max-time 3 \
@@ -297,7 +309,7 @@ echo 'A1 PASS: 4-digit reset confirmation stopped service, erased enrollment and
 
 # Keep the original interrupted-SFTP/Resume, signed-update and Direct Boot
 # regression suite, using another independent disposable S2 invitation.
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES \
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES \
   sh "$FIXTURE" "$SERVER" invite
 SETUP_USER=$(sudo sed -n 's/^Setup username: //p' "$STATE/invite.txt")
 DISPLAY_CODE=$(sudo sed -n 's/^Phone activation code (type digits only): //p' "$STATE/invite.txt")
@@ -319,7 +331,7 @@ wait_app_marker a1-ci-awaiting-approval
 
 # Approval is intentionally later than the failed PIN/SFTP session. Android
 # has stored only non-secret pending state and must use resume() without PIN.
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" approve
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" approve
 adb shell -T "run-as $PKG sh -c 'touch files/a1-ci-approval-done'"
 echo 'A1 CI: approved existing public key; Android must resume with original identity'
 
@@ -1711,7 +1723,7 @@ done
 [ "$SUCCESS" = 1 ] || { echo 'A1 SOCKS5 failed before first unlock' >&2; exit 1; }
 echo 'A1 PASS: cold reboot pre-unlock Keystore SSH -R / SOCKS5 / HTTP'
 
-sudo env GITHUB_ACTIONS=true AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" revoke
+sudo env GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" AAP2_A1_DISPOSABLE=YES sh "$FIXTURE" "$SERVER" revoke
 sleep 2
 if curl --noproxy '' --silent --max-time 3 \
    --proxy "socks5h://127.0.0.1:$PORT" \

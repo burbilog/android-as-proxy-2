@@ -744,7 +744,7 @@ class A1EnrollmentIntegrationTest {
             // Keep below the host's 75-minute instrumentation timeout.
             val soakSeconds = InstrumentationRegistry.getArguments()
                 .getString("aap2SoakSeconds", "0").toLong()
-            require(soakSeconds in setOf(0L, 1200L, 10800L))
+            require(soakSeconds in setOf(0L, 1200L, 10800L, 86400L))
             val extraSeconds = if (soakSeconds > 0L) soakSeconds + 300L else 0L
             withTimeout((70 * 60L + extraSeconds) * 1000L) {
                 while (!networkRelease.exists()) {

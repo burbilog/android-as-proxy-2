@@ -1,13 +1,20 @@
 #!/bin/sh
 # A1 emulator-only OpenSSH S2 fixture. THIS CHANGES /etc/ssh and creates
-# Unix accounts, so it is intentionally restricted to a fresh GitHub runner.
+# Unix accounts, so it is intentionally restricted to a fresh GitHub runner or explicitly marked disposable Incus lab.
 # NEVER run this on aap2-test, marduk or any persistent machine.
 set -eu
 umask 077
 
-[ "$(id -u)" -eq 0 ] && [ "$GITHUB_ACTIONS" = true ] &&
-  [ "$AAP2_A1_DISPOSABLE" = YES ] ||
-  { echo 'Refusing: a disposable GitHub-hosted root runner is required' >&2; exit 2; }
+# Local execution is permitted only in a fresh, explicitly marked Incus lab.
+# The root-owned marker is created by the host lifecycle script, never by A1.
+aap2_local_lab() {
+  [ "$(systemd-detect-virt --container 2>/dev/null)" = lxc ] &&
+    [ "$(stat -c '%u:%a' /etc/aap2-disposable-lab 2>/dev/null)" = 0:444 ] &&
+    [ "$(cat /etc/aap2-disposable-lab)" = aap2-incus-soak-v1 ]
+}
+[ "$(id -u)" -eq 0 ] && [ "${AAP2_A1_DISPOSABLE:-}" = YES ] &&
+  { [ "${GITHUB_ACTIONS:-}" = true ] || aap2_local_lab; } ||
+  { echo 'Refusing: a disposable root runner is required' >&2; exit 2; }
 
 SERVER="$1"
 ACTION="$2"
