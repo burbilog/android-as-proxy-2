@@ -29,7 +29,6 @@ internal class TransportGeneration(
     private var stoppedNs: Long? = null
     private var reason: StopReason? = null
     private var stoppedFrom: Phase? = null
-    private var forwarded: ForwardedSocketFactory? = null
     private val stopSignal = CountDownLatch(1)
     private val closeStarted = CountDownLatch(1)
     private val retired = CountDownLatch(1)
@@ -69,10 +68,10 @@ internal class TransportGeneration(
     fun snapshot(): Snapshot {
         val now = nowNs()
         return synchronized(lock) {
-            val forwarding = forwarded?.snapshot()
+            val socks = proxy.snapshot()
             Snapshot(id, phase, reason, stoppedFrom, TimeUnit.NANOSECONDS.toMillis((now - createdNs).coerceAtLeast(0)),
                 connectedNs?.let { TimeUnit.NANOSECONDS.toMillis(((stoppedNs ?: now) - it).coerceAtLeast(0)) },
-                proxy.snapshot(), threads.liveCount(), forwarding?.sockets ?: 0, forwarding?.creating ?: 0)
+                socks, threads.liveCount(), socks.directClients, 0)
         }
     }
 
@@ -200,11 +199,11 @@ internal class TransportGeneration(
         return reason == null
     }
 
-    fun startProxy(): ForwardedSocketFactory {
+    fun startProxy(): Socks5ProxyServer {
         proxy.start()
         return synchronized(lock) {
             check(reason == null) { "SSH generation retired" }
-            ForwardedSocketFactory(proxy.boundPort).also { forwarded = it }
+            proxy
         }
     }
 
@@ -222,7 +221,6 @@ internal class TransportGeneration(
         // These are non-I/O fences. Actual close is done independently below.
         proxy.sealAdmission()
         transport.seal()
-        forwarded?.seal()
         threads.seal()
         stopSignal.countDown()
         return true
@@ -240,12 +238,9 @@ internal class TransportGeneration(
                 nextSample = nowNs() + TimeUnit.SECONDS.toNanos(5)
             }
         }
-        val factory = synchronized(lock) { forwarded }
-        // No JSch lock is required for either abort. A blocked SOCKS close
-        // must not prevent the physical SSH transport from being closed.
+        // Keep SSH transport abort independent of SOCKS/channel cleanup.
         val abort = listOf(
             Thread({ transport.close() }, "AAP2-generation-$id-ssh-abort"),
-            Thread({ factory?.close() }, "AAP2-generation-$id-forward-abort"),
             Thread({ proxy.close() }, "AAP2-generation-$id-socks-abort")
         )
         abortThreads = abort
@@ -297,10 +292,8 @@ internal class TransportGeneration(
                 !thread.isAlive
             }
         }
-        val factory = synchronized(lock) { forwarded }
-        // The reader normally exits and performs JSch's own disconnect on
-        // socket abort. Do not race that cleanup with another disconnect.
-        // If a library thread fails to exit, retain this generation.
+        // The channel-backed SOCKS endpoints are closed by proxy.close();
+        // do not release this generation until all JSch threads have exited.
         retryUntil { threads.awaitTermination(1, TimeUnit.SECONDS) }
         var disconnectReturned = session == null
         try {
@@ -317,7 +310,6 @@ internal class TransportGeneration(
             disconnectReturned && (session == null ||
                 (!session.isConnected && session.portForwardingR.isEmpty())) &&
                 transport.isRetired() && proxy.awaitTermination(1, TimeUnit.SECONDS) &&
-                (factory == null || factory.awaitTermination(1, TimeUnit.SECONDS)) &&
                 threads.awaitTermination(1, TimeUnit.SECONDS)
         }
         retired.countDown()

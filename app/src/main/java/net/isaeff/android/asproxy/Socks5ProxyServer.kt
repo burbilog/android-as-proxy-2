@@ -2,6 +2,8 @@ package net.isaeff.android.asproxy
 
 import java.io.DataInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -98,13 +100,14 @@ class Socks5ProxyServer internal constructor(
         val limit: Int, val occupied: Int, val free: Int,
         val handshake: Int, val dns: Int, val connect: Int, val reply: Int,
         val relay: Int, val halfClosed: Int, val closing: Int,
-        val clients: Int, val peers: Int, val tasks: Int,
+        val clients: Int, val directClients: Int, val peers: Int, val tasks: Int,
         val accepted: Long, val completed: Long, val rejected: Long,
         val oldestMs: Long, val writeAgeMs: Long, val listenerRunning: Boolean,
         val rx: Long, val tx: Long, val terminations: Map<CloseReason, Long>
     ) {
         fun invariantHolds() = occupied in 0..limit && free == limit - occupied &&
-            clients in 0..occupied && peers in 0..occupied && tasks in 0..(2 * occupied) &&
+            clients in 0..occupied && directClients in 0..clients &&
+            peers in 0..occupied && tasks in 0..(2 * occupied) &&
             accepted == completed + occupied &&
             handshake + dns + connect + reply + relay + halfClosed + closing == occupied
     }
@@ -120,6 +123,7 @@ class Socks5ProxyServer internal constructor(
             count(Phase.HANDSHAKE), count(Phase.RESOLVING), count(Phase.CONNECTING),
             count(Phase.REPLY), count(Phase.RELAYING) - half, half, connections.count { it.closing },
             connections.count { !it.socketsClosed },
+            connections.count { !it.socketsClosed && it.direct },
             connections.count { !it.socketsClosed && it.peer != null },
             connections.sumOf { it.tasks }, acceptedCounter, terminations.values.sum(),
             rejectedCounter.get(), connections.maxOfOrNull { age(it.acceptedNs) } ?: 0L,
@@ -130,7 +134,36 @@ class Socks5ProxyServer internal constructor(
             terminations.toMap())
     }
 
-    private class Connection(val client: Socket, val acceptedNs: Long) {
+    /**
+     * A SOCKS client may be either the stable loopback TCP endpoint or an
+     * already-open SSH forwarded-tcpip channel. Both share one admission
+     * budget, relay implementation and cleanup registry.
+     */
+    internal interface ClientEndpoint : AutoCloseable {
+        fun prepare(handshakeTimeoutMs: Int)
+        fun finishHandshake()
+        fun getInputStream(): InputStream
+        fun getOutputStream(): OutputStream
+        fun shutdownOutput()
+        override fun close()
+    }
+
+    private class TcpClient(private val socket: Socket) : ClientEndpoint {
+        override fun prepare(handshakeTimeoutMs: Int) {
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.soTimeout = handshakeTimeoutMs
+        }
+        override fun finishHandshake() { socket.soTimeout = 0 }
+        override fun getInputStream() = socket.getInputStream()
+        override fun getOutputStream() = socket.getOutputStream()
+        override fun shutdownOutput() = socket.shutdownOutput()
+        override fun close() = socket.close()
+    }
+
+    private class Connection(
+        val client: ClientEndpoint, val acceptedNs: Long, val direct: Boolean
+    ) {
         var phase = Phase.HANDSHAKE
         var phaseStartedNs = acceptedNs
         val up = Direction(acceptedNs)
@@ -213,7 +246,8 @@ class Socks5ProxyServer internal constructor(
                     synchronized(registryLock) {
                         if (!sealed) {
                             if (connections.size < maxConnections) {
-                                connection = Connection(client, nowNs()).also { connections.add(it) }
+                                connection = Connection(TcpClient(client), nowNs(), direct = false)
+                                    .also { connections.add(it) }
                                 acceptedCounter++
                             } else {
                                 rejected = rejectedCounter.incrementAndGet()
@@ -243,6 +277,33 @@ class Socks5ProxyServer internal constructor(
                 return
             }
         }
+    }
+
+    /**
+     * Admit a JSch forwarded-tcpip channel without adding a second local TCP
+     * hop. A true return transfers endpoint ownership, including submission
+     * failure; false leaves rejection and close to the caller.
+     */
+    internal fun admitDirect(client: ClientEndpoint): Boolean {
+        var rejected = 0L
+        val connection = synchronized(registryLock) {
+            if (!running || sealed) null
+            else if (connections.size >= maxConnections) {
+                rejected = rejectedCounter.incrementAndGet()
+                null
+            } else Connection(client, nowNs(), direct = true).also {
+                connections.add(it)
+                acceptedCounter++
+            }
+        }
+        if (connection == null) {
+            if (rejected != 0L && (rejected == 1L || rejected % 32L == 0L)) {
+                try { onConnectionLimit?.invoke(rejected) } catch (_: RuntimeException) { }
+            }
+            return false
+        }
+        submitOwned(connection) { handleClient(connection) }
+        return true
     }
 
     // execute(), rather than submit(), lets shutdownNow() return our actual
@@ -344,8 +405,11 @@ class Socks5ProxyServer internal constructor(
     private fun closeOwnedSockets(connection: Connection) {
         val peer = synchronized(registryLock) { connection.peer }
         try {
-            closeQuietly(connection.client)
-            peer?.let(::closeQuietly)
+            // Retire the destination first for channel-backed clients: a
+            // blocked channel close must not leave the peer socket occupied.
+            if (connection.direct) peer?.let(::closeQuietly)
+            try { connection.client.close() } catch (_: IOException) { }
+            if (!connection.direct) peer?.let(::closeQuietly)
         } finally {
             synchronized(registryLock) {
                 connection.socketsClosed = true
@@ -451,9 +515,7 @@ class Socks5ProxyServer internal constructor(
     private fun handleClient(connection: Connection) {
         val client = connection.client
         try {
-            client.tcpNoDelay = true
-            client.keepAlive = true
-            client.soTimeout = handshakeTimeoutMs // Handshake only; not a relay idle timeout.
+            client.prepare(handshakeTimeoutMs)
             val input = DataInputStream(client.getInputStream())
             val output = client.getOutputStream()
 
@@ -549,13 +611,13 @@ class Socks5ProxyServer internal constructor(
 
             // Scanner owns half-close and write deadlines. A fully open
             // idle relay has no read timeout.
-            client.soTimeout = 0
+            client.finishHandshake()
             peer.soTimeout = 0
             if (!beginRelay(connection)) return
             if (!submitOwned(connection) {
-                    copy(connection, peer, client, connection.down, downlinkCounter)
+                    copy(connection, TcpClient(peer), client, connection.down, downlinkCounter)
                 }) return
-            copy(connection, client, peer, connection.up, uplinkCounter)
+            copy(connection, client, TcpClient(peer), connection.up, uplinkCounter)
         } catch (_: SocketTimeoutException) {
             requestClose(connection, CloseReason.HANDSHAKE_TIMEOUT)
         } catch (_: IOException) {
@@ -604,7 +666,7 @@ class Socks5ProxyServer internal constructor(
     }
 
     private fun copy(
-        connection: Connection, source: Socket, destination: Socket,
+        connection: Connection, source: ClientEndpoint, destination: ClientEndpoint,
         direction: Direction, byteCount: AtomicLong
     ) {
         val buffer = ByteArray(64 * 1024)

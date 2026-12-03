@@ -19,3 +19,8 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# JSch loads the forwarded-tcpip daemon by class name at runtime.
+-keep class net.isaeff.android.asproxy.JschSocksForwardingDaemon {
+    public <init>();
+    public *;
+}

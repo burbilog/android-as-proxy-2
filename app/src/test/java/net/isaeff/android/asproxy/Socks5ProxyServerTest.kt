@@ -9,6 +9,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
@@ -26,8 +27,10 @@ class Socks5ProxyServerTest {
     private fun startProxy(): Socks5ProxyServer =
         Socks5ProxyServer(port = 0).also { it.start(); proxies.add(it) }
 
-    private fun connect(proxy: Socks5ProxyServer, host: String, port: Int, domain: Boolean): Socket {
-        val client = Socket("127.0.0.1", proxy.boundPort)
+    private fun connect(proxy: Socks5ProxyServer, host: String, port: Int, domain: Boolean): Socket =
+        connect(Socket("127.0.0.1", proxy.boundPort), host, port, domain)
+
+    private fun connect(client: Socket, host: String, port: Int, domain: Boolean): Socket {
         client.soTimeout = 10_000
         val out = client.getOutputStream()
         val input = DataInputStream(client.getInputStream())
@@ -52,6 +55,38 @@ class Socks5ProxyServerTest {
         }
         input.readFully(ByteArray(addressLength + 2))
         return client
+    }
+
+    private fun directClient(proxy: Socks5ProxyServer): Socket {
+        val listener = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val remote = Socket("127.0.0.1", listener.localPort)
+        val local = listener.accept()
+        listener.close()
+        val endpoint = object : Socks5ProxyServer.ClientEndpoint {
+            override fun prepare(handshakeTimeoutMs: Int) {
+                local.tcpNoDelay = true
+                local.keepAlive = true
+                local.soTimeout = handshakeTimeoutMs
+            }
+            override fun finishHandshake() { local.soTimeout = 0 }
+            override fun getInputStream() = local.getInputStream()
+            override fun getOutputStream() = local.getOutputStream()
+            override fun shutdownOutput() = local.shutdownOutput()
+            override fun close() = local.close()
+        }
+        if (!proxy.admitDirect(endpoint)) {
+            remote.close()
+            endpoint.close()
+            throw AssertionError("Direct endpoint was rejected")
+        }
+        return remote
+    }
+
+    private fun readFully(socket: Socket, size: Int): ByteArray =
+        ByteArray(size).also { DataInputStream(socket.getInputStream()).readFully(it) }
+
+    private fun assertEof(socket: Socket) {
+        assertEquals(-1, socket.getInputStream().read())
     }
 
     @Test fun domainConnectAndLargeFullDuplexTransfer() {
@@ -86,6 +121,98 @@ class Socks5ProxyServerTest {
         assertFalse("echo server hung", echoThread.isAlive)
         assertEquals(payload.size.toLong(), proxy.bytesToInternet)
         assertEquals(payload.size.toLong(), proxy.bytesFromInternet)
+    }
+
+    @Test fun directChannelIngressPreservesHalfCloseAndSharesLocalListenerCapacity() {
+        val proxy = Socks5ProxyServer(port = 0, maxConnections = 1)
+            .also { it.start(); proxies.add(it) }
+        val request = ByteArray(4096) { (it * 17 + 3).toByte() }
+        val response = ByteArray(8192) { (it * 31 + 7).toByte() }
+
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { target ->
+            val clientFirst = directClient(proxy)
+            try {
+                awaitCondition { proxy.admittedConnections == 1 }
+                Socket("127.0.0.1", proxy.boundPort).use { excess ->
+                    excess.soTimeout = 2_000
+                    assertEof(excess)
+                }
+                awaitCondition { proxy.rejectedConnections == 1L }
+
+                val targetTask = FutureTask<Unit> {
+                    target.accept().use { peer ->
+                        peer.soTimeout = 5_000
+                        assertArrayEquals(request, readFully(peer, request.size))
+                        assertEof(peer)
+                        peer.getOutputStream().write(response)
+                        peer.getOutputStream().flush()
+                        peer.shutdownOutput()
+                    }
+                }
+                Thread(targetTask, "direct-half-close-client-first").start()
+                connect(clientFirst, "127.0.0.1", target.localPort, domain = false)
+                clientFirst.getOutputStream().write(request)
+                clientFirst.getOutputStream().flush()
+                clientFirst.shutdownOutput()
+                assertArrayEquals(response, readFully(clientFirst, response.size))
+                assertEof(clientFirst)
+                targetTask.get(5, TimeUnit.SECONDS)
+            } finally {
+                clientFirst.close()
+            }
+            awaitCondition { proxy.admittedConnections == 0 }
+
+            val targetFirst = directClient(proxy)
+            try {
+                val targetTask = FutureTask<Unit> {
+                    target.accept().use { peer ->
+                        peer.soTimeout = 5_000
+                        peer.getOutputStream().write(response)
+                        peer.getOutputStream().flush()
+                        peer.shutdownOutput()
+                        assertArrayEquals(request, readFully(peer, request.size))
+                        assertEof(peer)
+                    }
+                }
+                Thread(targetTask, "direct-half-close-target-first").start()
+                connect(targetFirst, "127.0.0.1", target.localPort, domain = false)
+                assertArrayEquals(response, readFully(targetFirst, response.size))
+                assertEof(targetFirst)
+                targetFirst.getOutputStream().write(request)
+                targetFirst.getOutputStream().flush()
+                targetFirst.shutdownOutput()
+                targetTask.get(5, TimeUnit.SECONDS)
+            } finally {
+                targetFirst.close()
+            }
+        }
+        awaitCondition { proxy.admittedConnections == 0 }
+
+        // The stable Android-local TCP SOCKS endpoint remains available and
+        // consumes the same admission budget as forwarded SSH channels.
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { target ->
+            val echoTask = FutureTask<Unit> {
+                target.accept().use { peer ->
+                    peer.soTimeout = 5_000
+                    val payload = byteArrayOf(1, 2, 3, 4)
+                    assertArrayEquals(payload, readFully(peer, payload.size))
+                    assertEof(peer)
+                    peer.getOutputStream().write(payload)
+                    peer.shutdownOutput()
+                }
+            }
+            Thread(echoTask, "local-socks-half-close").start()
+            connect(proxy, "127.0.0.1", target.localPort, domain = false).use { local ->
+                val payload = byteArrayOf(1, 2, 3, 4)
+                local.getOutputStream().write(payload)
+                local.shutdownOutput()
+                assertArrayEquals(payload, readFully(local, payload.size))
+                assertEof(local)
+            }
+            echoTask.get(5, TimeUnit.SECONDS)
+        }
+        assertEquals(0, proxy.snapshot().directClients)
+        assertTrue(proxy.snapshot().invariantHolds())
     }
 
     @Test fun incompleteSocksHandshakeTimesOutAndReleasesSlot() {

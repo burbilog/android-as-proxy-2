@@ -190,11 +190,15 @@ internal class KeystoreSshTunnelManager(
                     // Each listener is new and the old generation has been
                     // fully retired before this attempt could begin.
                     checkLive(gen, TransportGeneration.Phase.FORWARDING, 15_000L)
-                    val forwarded = gen.startProxy()
+                    val proxy = gen.startProxy()
                     DiagnosticEvents.event(Code.SOCKS_LISTENER_STARTED, gen.id)
                     ensureLive(gen)
+                    // JSch's socket-backed forwarded-tcpip channel collapses
+                    // TCP EOF into full close. The daemon adapter preserves
+                    // independent SSH channel directions while keeping the
+                    // local 127.0.0.1:11080 SOCKS listener available.
                     attempt.setPortForwardingR("127.0.0.1", profile.remotePort,
-                        "127.0.0.1", gen.proxy.boundPort, forwarded)
+                        JschSocksForwardingDaemon::class.java.name, arrayOf(proxy))
                     ensureLive(gen)
                     val ready = synchronized(lifecycleLock) {
                         !destroyed && generation === gen && shouldRun() && gen.publishReady {
