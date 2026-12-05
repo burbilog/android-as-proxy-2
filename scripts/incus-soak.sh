@@ -142,7 +142,7 @@ case "$action" in
     collect "$1"
     owned
     state=$(ic info "$target" | sed -n 's/^Status: //p' | head -n 1)
-    if [ "$state" = Running ]; then ic stop "$target"; fi
+    if [ "$state" = RUNNING ]; then ic stop "$target"; fi
     ic delete "$target"
     ;;
   *) usage; exit 2 ;;
