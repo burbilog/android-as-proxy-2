@@ -25,7 +25,8 @@ case "$action" in
       sudo openssh-server openssh-client iptables tcpdump python3 procps iproute2 \
       libgl1 libegl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcb1 libxcomposite1 \
       libxcursor1 libxi6 libxrandr2 libxtst6 libnss3 libasound2t64 libpulse0 \
-      libdbus-1-3 libfontconfig1 libxkbcommon0
+      libdbus-1-3 libfontconfig1 libxkbcommon0 libxcb-cursor0 libxdamage1 \
+      libxrender1 libxcb-xinerama0 libxkbcommon-x11-0
     # Verify KVM, systemd and isolated iptables access before lengthy downloads.
     test -r /dev/kvm && test -w /dev/kvm
     iptables -S INPUT >/dev/null
@@ -46,8 +47,18 @@ case "$action" in
     set -o pipefail
     [ "$rc" = 0 ]
     sdkmanager 'platform-tools' 'emulator' 'platforms;android-35' 'build-tools;35.0.0' "$image"
-    emulator -accel-check
+    emulator -accel-check > /var/log/aap2-kvm-check.txt 2>&1
     printf 'no\n' | avdmanager create avd --name "$avd" --package "$image" --device pixel_2
+    {
+      printf 'source_sha=%s\n' "$(cat "$lab/source-sha")"
+      date -u
+      uname -a
+      cat /etc/os-release
+      java -version
+      emulator -version
+      sdkmanager --list_installed || true
+      avdmanager list avd || true
+    } > /var/log/aap2-environment.txt 2>&1
     touch "$lab/prepared"
     ;;
   run)
@@ -59,7 +70,7 @@ case "$action" in
       rc=$?
       trap - EXIT
       printf 'exit=%s finished_utc=%s\n' "$rc" "$(date -u +%FT%TZ)" > "$lab/result"
-      # Preserve the instance and evidence on failure; systemd may stop its emulator.
+      # The tagged container and on-disk evidence remain for diagnosis on failure.
       if [ "$rc" = 0 ]; then adb -s emulator-5554 emu kill >/dev/null 2>&1 || true; fi
       exit "$rc"
     }

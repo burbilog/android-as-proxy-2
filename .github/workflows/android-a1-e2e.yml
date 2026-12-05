@@ -110,5 +110,8 @@ jobs:
             /tmp/aap2-network-monitor-${{ matrix.api-level }}.jsonl
             /tmp/aap2-r14-${{ matrix.api-level }}.*
             /tmp/aap2-rc3-target.jsonl
+            /tmp/aap2-transport-attach-${{ matrix.api-level }}.json
+            /tmp/aap2-transport-blocked-worker-${{ matrix.api-level }}.json
+            /tmp/aap2-transport-boundary-${{ matrix.api-level }}.log
             /tmp/aap2-soak-${{ matrix.api-level }}/
           if-no-files-found: ignore

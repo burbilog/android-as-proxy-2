@@ -34,19 +34,24 @@ default and incusbr0; they are not assumed to exist):
 
 Create archives the exact tracked Git HEAD and records its SHA in the guest;
 uncommitted working-tree changes and host secrets are not copied.
-Start uses a transient guest systemd unit; closing the host terminal does
-not cancel it. Ctrl-C in logs stops the tail only. A successful smoke
-includes the normal A1 E2E and then 20 minutes of soak. The instance is
-single-use: collect and recreate before another run.
+Start uses a guest systemd unit; closing the host terminal does not cancel
+it. Ctrl-C in `logs` stops only the tail. A successful smoke includes the
+normal A1 E2E and then 20 minutes of soak. The instance is single-use.
 
-    bash scripts/incus-soak.sh collect 30 ~/aap2-soak-results
+After a successful run, teardown automatically exports a timestamped
+evidence archive and then deletes only the tagged instance:
+
     bash scripts/incus-soak.sh teardown 30 ~/aap2-soak-results
 
-Teardown refuses an active test and exports a timestamped evidence archive
-before deleting only the tagged instance. A failed creation or run is
-preserved for diagnosis. If aborting a running test deliberately, use
-`incus exec local:aap2-soak-api30 -- systemctl stop aap2-soak` and then
-collect before teardown. An aborted run is not a pass.
+Use `collect` separately only when you want a diagnostic snapshot while
+keeping the instance (especially after a failure). Do not teardown a failed
+run until its evidence has been reviewed. If deliberately aborting a live
+test, stop the guest unit first:
+
+    incus exec local:aap2-soak-api30 -- systemctl stop aap2-soak
+    bash scripts/incus-soak.sh collect 30 ~/aap2-soak-results
+
+An aborted run is not a pass.
 
 After validating the local smoke, create a new instance for a continuous
 three-hour or 24-hour soak:
@@ -63,8 +68,17 @@ credentials. Treat diagnostics as local test data, not public logs.
 
 ## Status
 
-The local Incus path is an implementation pending validation on marduk.
-KVM access, emulator boot, guest iptables and the A1 suite must actually
-pass before claiming a successful local soak. If the unprivileged container
-cannot provide the necessary kernel features, stop and diagnose rather
-than enabling privileged mode or weakening host security.
+GitHub-hosted emulator smoke run [#445](https://github.com/burbilog/android-as-proxy-2/actions/runs/47222140374) passed on API 30 and API 34, including the 20-minute soak, four fault types, strict R14, resource return, Direct Boot and revoke. This validates the current A1 harness, not Incus.
+
+The local Incus path remains pending validation on marduk. First run a 20-minute
+local smoke on each API. Only after both pass should the three-hour and then
+24-hour unattended runs begin. KVM access, emulator boot, guest iptables and
+the A1 suite must actually pass before claiming a successful local soak. If
+the unprivileged container cannot provide the necessary kernel features,
+stop and diagnose rather than enabling privileged mode or weakening host
+security.
+
+The harness supports 86400 seconds only inside the root-owned marked Incus
+container. The Android instrumentation watchdog and host timeout both include
+the full 24-hour duration plus bounded cleanup margin. No GitHub-hosted job
+or physical device is used by this local path.
