@@ -53,13 +53,18 @@ test, stop the guest unit first:
 
 An aborted run is not a pass.
 
-After validating the local smoke, create a new instance for a continuous
-three-hour or 24-hour soak:
+After both local smoke runs pass, create a fresh instance for the longer
+runs. Run three hours first, then create another fresh instance for 24 hours:
 
+    AAP2_ACCEPT_ANDROID_LICENSES=YES bash scripts/incus-soak.sh create 30 default incusbr0
+    bash scripts/incus-soak.sh start 30 three-hours
+    # After reviewing and tearing down the successful three-hour run:
     AAP2_ACCEPT_ANDROID_LICENSES=YES bash scripts/incus-soak.sh create 30 default incusbr0
     bash scripts/incus-soak.sh start 30 24h
 
-Repeat with API 34. The 24-hour clock covers the soak itself, not SDK setup,
+Repeat the same sequence with API 34. Do not run both containers concurrently
+unless the host has enough spare CPU, RAM and storage; sequential execution is
+the conservative default. The 24-hour clock covers the soak itself, not SDK setup,
 build, normal E2E or final Direct Boot/revoke. No splitting into fresh
 emulators. Keep marduk awake and Incus running. The archive includes
 structured resource history, per-batch R14 traces, emulator/harness logs

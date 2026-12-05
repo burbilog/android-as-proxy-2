@@ -43,6 +43,7 @@ collect() {
     shopt -s nullglob
     cd /
     files=(var/log/aap2-soak.log var/log/aap2-emulator.log
+      var/log/aap2-environment.txt var/log/aap2-kvm-check.txt
       var/lib/aap2-lab/source-sha var/lib/aap2-lab/result
       tmp/aap2-transport-churn-* tmp/aap2-network-transitions-*.jsonl
       tmp/aap2-network-monitor-*.jsonl tmp/aap2-r14-* tmp/aap2-rc3-target.jsonl
@@ -122,15 +123,21 @@ case "$action" in
     esac
     active=$(guest systemctl show aap2-soak -p ActiveState --value || true)
     substate=$(guest systemctl show aap2-soak -p SubState --value || true)
-    case "$active:$substate" in
-      activating:*|deactivating:*|active:running|active:start|active:start-pre|active:start-post|active:stop|active:stop-sigterm|active:stop-sigkill|active:stop-post)
-        die 'Soak still active. Stop explicitly if aborting; collect before deleting.' ;;
+    case "$active" in
+      activating|deactivating)
+        die 'Soak is transitioning. Wait for it to finish before teardown.' ;;
+      active)
+        case "$substate" in
+          exited|dead) ;;
+          *) die "Soak is still active (substate=$substate). Stop explicitly if aborting." ;;
+        esac
+        ;;
     esac
     # Final evidence is always exported before the tagged instance is removed.
     collect "$1"
     owned
     state=$(ic info "$target" | sed -n 's/^Status: //p' | head -n 1)
-    [ "$state" = Running ] && ic stop "$target"
+    if [ "$state" = Running ]; then ic stop "$target"; fi
     ic delete "$target"
     ;;
   *) usage; exit 2 ;;
