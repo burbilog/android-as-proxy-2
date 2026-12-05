@@ -83,8 +83,11 @@ case "$action" in
     if ic info "$target" >/dev/null 2>&1; then die "Instance already exists: $target"; fi
     ic storage show "local:$1" >/dev/null
     ic network show "local:$2" >/dev/null
-    network_type=$(ic network show "local:$2" | sed -n 's/^type: //p' | head -n 1)
-    [ "$network_type" = bridge ] || die "Network must be a managed bridge, got: $network_type"
+    network_info=$(ic network show "local:$2")
+    network_type=$(sed -n 's/^type: //p' <<<"$network_info" | head -n 1)
+    network_managed=$(sed -n 's/^managed: //p' <<<"$network_info" | head -n 1)
+    [ "$network_type" = bridge ] && [ "$network_managed" = true ] ||
+      die "Network must be a managed bridge (type=bridge, managed=true), got: type=$network_type managed=$network_managed"
     sha=$(git -C "$root" rev-parse HEAD)
     # No inherited profiles, bind mounts, USB devices, host ADB or host SSH.
     ic launch images:ubuntu/24.04 "$target" --no-profiles --storage "$1" --network "$2" \
