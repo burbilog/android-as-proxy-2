@@ -68,6 +68,9 @@ case "$action" in
     [ "${AAP2_ACCEPT_ANDROID_LICENSES:-}" = YES ] ||
       die 'Review https://developer.android.com/studio#terms then set AAP2_ACCEPT_ANDROID_LICENSES=YES'
     [ "$(uname -m)" = x86_64 ] && [ -c /dev/kvm ] || die 'x86_64 host with /dev/kvm required'
+    bash -n "$root/scripts/incus-soak.sh" "$root/scripts/incus-soak-guest.sh" \
+      "$root/scripts/ci-a1-android.sh" "$root/scripts/ci-a1-soak.sh"
+    sh -n "$root/scripts/ci-a1-server.sh"
     [[ "$1" =~ ^[a-zA-Z0-9_.-]+$ && "$2" =~ ^[a-zA-Z0-9_.-]+$ ]] || die 'Invalid local pool/network'
     if ic info "$target" >/dev/null 2>&1; then die "Instance already exists: $target"; fi
     ic storage show "local:$1" >/dev/null
