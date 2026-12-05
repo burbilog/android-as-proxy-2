@@ -74,11 +74,14 @@ case "$action" in
     [ "${AAP2_ACCEPT_ANDROID_LICENSES:-}" = YES ] ||
       die 'Review https://developer.android.com/studio#terms then set AAP2_ACCEPT_ANDROID_LICENSES=YES'
     [ "$(uname -m)" = x86_64 ] && [ -c /dev/kvm ] || die 'x86_64 host with /dev/kvm required'
-    bash -n "$root/scripts/incus-soak.sh"
-    bash -n "$root/scripts/incus-soak-guest.sh"
-    bash -n "$root/scripts/ci-a1-android.sh"
-    bash -n "$root/scripts/ci-a1-soak.sh"
-    sh -n "$root/scripts/ci-a1-server.sh"
+    git -C "$root" diff --quiet HEAD -- scripts/incus-soak.sh ||
+      die 'Host lifecycle script has local changes; commit or revert them first'
+    sha=$(git -C "$root" rev-parse HEAD)
+    git -C "$root" show "$sha:scripts/incus-soak.sh" | bash -n
+    git -C "$root" show "$sha:scripts/incus-soak-guest.sh" | bash -n
+    git -C "$root" show "$sha:scripts/ci-a1-android.sh" | bash -n
+    git -C "$root" show "$sha:scripts/ci-a1-soak.sh" | bash -n
+    git -C "$root" show "$sha:scripts/ci-a1-server.sh" | sh -n
     [[ "$1" =~ ^[a-zA-Z0-9_.-]+$ && "$2" =~ ^[a-zA-Z0-9_.-]+$ ]] || die 'Invalid local pool/network'
     if ic info "$target" >/dev/null 2>&1; then die "Instance already exists: $target"; fi
     ic storage show "local:$1" >/dev/null
@@ -88,7 +91,6 @@ case "$action" in
     network_managed=$(sed -n 's/^managed: //p' <<<"$network_info" | head -n 1)
     [ "$network_type" = bridge ] && [ "$network_managed" = true ] ||
       die "Network must be a managed bridge (type=bridge, managed=true), got: type=$network_type managed=$network_managed"
-    sha=$(git -C "$root" rev-parse HEAD)
     # No inherited profiles, bind mounts, USB devices, host ADB or host SSH.
     ic launch images:ubuntu/24.04 "$target" --no-profiles --storage "$1" --network "$2" \
       -c security.privileged=false -c limits.cpu=4 -c limits.memory=8GiB \
