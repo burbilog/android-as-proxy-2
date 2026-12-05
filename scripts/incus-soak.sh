@@ -131,8 +131,8 @@ case "$action" in
     owned
     state=$(ic info "$target" | sed -n 's/^Status: //p' | head -n 1)
     case "$state" in
-      Running) ;;
-      Stopped) ic start "$target" ;;
+      RUNNING) ;;
+      STOPPED) ic start "$target" ;;
       *) die "Unexpected Incus instance state: $state" ;;
     esac
     active=$(guest systemctl show aap2-soak -p ActiveState --value || true)
