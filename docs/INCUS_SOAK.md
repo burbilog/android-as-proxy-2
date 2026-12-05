@@ -43,9 +43,10 @@ evidence archive and then deletes only the tagged instance:
 
     bash scripts/incus-soak.sh teardown 30 ~/aap2-soak-results
 
-Use `collect` separately only when you want a diagnostic snapshot while
-keeping the instance (especially after a failure). Do not teardown a failed
-run until its evidence has been reviewed. If deliberately aborting a live
+Use `collect` separately after the soak unit has exited when you want a
+diagnostic archive but want to keep the instance (especially after a failure).
+It refuses to archive a live run, avoiding inconsistent copies of growing logs.
+Do not teardown a failed run until its evidence has been reviewed. If deliberately aborting a live
 test, stop the guest unit first:
 
     incus exec local:aap2-soak-api30 -- systemctl stop aap2-soak

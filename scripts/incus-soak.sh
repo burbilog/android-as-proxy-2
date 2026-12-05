@@ -35,6 +35,12 @@ owned() {
 collect() {
   local out=$1 tmp
   owned
+  active=$(guest systemctl show aap2-soak -p ActiveState --value || true)
+  substate=$(guest systemctl show aap2-soak -p SubState --value || true)
+  if [ "$active" = activating ] || [ "$active" = deactivating ] ||
+     { [ "$active" = active ] && [ "$substate" != exited ] && [ "$substate" != dead ]; }; then
+    die "Refusing an inconsistent live snapshot (state=$active/$substate); wait for the soak to finish"
+  fi
   mkdir -p -- "$out"
   out=$(cd -- "$out" && pwd)
   tmp=$(mktemp "$out/.${name}.XXXXXX")
